@@ -1,0 +1,69 @@
+name: Build Windows ARM64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows-arm64:
+    name: Build Windows ARM64 Portable ZIP
+    runs-on: windows-11-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries (ARM64)
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --locked -p frame-ui -p frame-tools
+
+      - name: Fetch pinned LGPL-2.1 libmpv-2.dll (ARM64)
+        shell: pwsh
+        run: |
+          $mpvTag = "2026-12-19-af46702b05"
+          $mpvAsset = "mpv-dev-lgpl-aarch64-20261219-git-af46702b05.7z"
+          $url = "https://github.com/zhongfly/mpv-winbuild/releases/download/$mpvTag/$mpvAsset"
+
+          New-Item -ItemType Directory -Force -Path third_party/mpv | Out-Null
+          $archive = "third_party/mpv/$mpvAsset"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+
+          tar -xf $archive -C "third_party/mpv" "libmpv-2.dll"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "third_party/mpv/libmpv-2.dll")) {
+            7z e $archive "libmpv-2.dll" -o"third_party/mpv" -y
+          }
+          if (-not (Test-Path "third_party/mpv/libmpv-2.dll")) {
+            throw "Failed to extract libmpv-2.dll"
+          }
+
+      - name: Stage release files and package portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/stage/bin | Out-Null
+          Copy-Item target/release/frame-ui.exe dist/stage/frame-rust.exe
+          Copy-Item target/release/frame-tools.exe dist/stage/bin/frame-tools.exe
+          Copy-Item third_party/mpv/libmpv-2.dll dist/stage/bin/libmpv-2.dll
+          Copy-Item LICENSE-MIT dist/stage/LICENSE-MIT
+          Copy-Item LICENSE-APACHE dist/stage/LICENSE-APACHE
+          Copy-Item THIRD_PARTY_NOTICES.txt dist/stage/THIRD_PARTY_NOTICES.txt
+
+          $zipOut = "dist/frame-rust-arm64-portable.zip"
+          Compress-Archive -Path dist/stage/* -DestinationPath "$zipOut" -Force
+
+      - name: Upload ARM64 portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: frame-rust-arm64-portable
+          path: dist/frame-rust-arm64-portable.zip
+          retention-days: 7
