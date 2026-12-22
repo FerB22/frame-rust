@@ -46,6 +46,18 @@ pub struct PkgEntry {
     pub length: usize,
 }
 
+impl PkgEntry {
+    /// Returns a relative path suitable for extraction to disk.
+    pub fn safe_relative_path(&self) -> Result<PathBuf> {
+        // Virtual lookup strips leading separators, but native extraction must reject them.
+        #[cfg(target_os = "linux")]
+        if self.raw_path.starts_with(['/', '\\']) {
+            return Err(PkgError::UnsafeEntryPath(self.raw_path.clone()));
+        }
+        validate_safe_relative_path(&self.normalized_path)
+    }
+}
+
 /// Parsed Wallpaper Engine `.pkg` archive backed by an owned byte buffer for zero-copy slicing.
 #[derive(Debug)]
 pub struct PkgArchive {
@@ -184,7 +196,7 @@ impl PkgArchive {
 
         let mut written = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
-            let safe_rel = validate_safe_relative_path(&entry.normalized_path)?;
+            let safe_rel = entry.safe_relative_path()?;
             let out_path = dest_dir.join(safe_rel);
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|source| PkgError::Io {
@@ -213,6 +225,15 @@ pub fn normalize_virtual_path(raw: &str) -> String {
 
 fn validate_safe_relative_path(normalized: &str) -> Result<PathBuf> {
     if normalized.is_empty() {
+        return Err(PkgError::UnsafeEntryPath(normalized.to_string()));
+    }
+    // Unix Path::components does not recognize Windows drive prefixes.
+    #[cfg(not(windows))]
+    if normalized
+        .as_bytes()
+        .get(0..2)
+        .is_some_and(|prefix| prefix[0].is_ascii_alphabetic() && prefix[1] == b':')
+    {
         return Err(PkgError::UnsafeEntryPath(normalized.to_string()));
     }
     let rel = Path::new(normalized);
@@ -296,5 +317,53 @@ mod tests {
 
         assert!(validate_safe_relative_path("../escape.txt").is_err());
         assert!(validate_safe_relative_path("C:/windows/win.ini").is_err());
+        assert!(validate_safe_relative_path("C:relative.txt").is_err());
+        assert!(validate_safe_relative_path("materials/normal.tex").is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extraction_rejects_unsafe_native_paths() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("frame-pkg-extract-{}-{n}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("failed to create fixture directory: {err}"),
+            }
+        };
+        let out = root.join("out");
+        for path in [
+            "../escape.txt",
+            r"..\escape.txt",
+            "C:/escape.txt",
+            "C:escape.txt",
+            "/escape.txt",
+            r"\server\share\escape.txt",
+        ] {
+            let archive =
+                PkgArchive::from_bytes(build_synthetic_pkg("PKGV0002", &[(path, b"unsafe")]))
+                    .unwrap();
+            assert!(
+                matches!(archive.extract_all(&out), Err(PkgError::UnsafeEntryPath(_))),
+                "{path}"
+            );
+            assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+        }
+        let path = r"materials\Mixed Case.tex";
+        let archive =
+            PkgArchive::from_bytes(build_synthetic_pkg("PKGV0002", &[(path, b"safe")])).unwrap();
+        assert_eq!(
+            archive.extract_all(&out).unwrap(),
+            vec![out.join("materials/Mixed Case.tex")]
+        );
+        assert_eq!(
+            fs::read(out.join("materials/Mixed Case.tex")).unwrap(),
+            b"safe"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

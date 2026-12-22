@@ -3,26 +3,37 @@
 //! - `compare`: quantitative visual parity diff (PSNR, SSIM, p99 error, amplified diff PNG).
 //! - `run-scene`: live multi-monitor behind-icons scene wallpaper runner.
 
+#[cfg(any(windows, target_os = "linux"))]
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+#[cfg(any(windows, target_os = "linux"))]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+#[cfg(any(windows, target_os = "linux"))]
+use std::time::Duration;
+use std::time::Instant;
 
 use frame_audio::{
     AudioSpectrumSnapshot, MediaMetadataSnapshot, MediaPlaybackState as AudioMediaPlaybackState,
-    OtherAudioMonitor, SceneSoundPlayer, SmtcMediaMonitor, WasapiLoopbackCapture,
 };
+#[cfg(any(windows, target_os = "linux"))]
+use frame_audio::{OtherAudioMonitor, SceneSoundPlayer, SmtcMediaMonitor, WasapiLoopbackCapture};
+#[cfg(any(windows, target_os = "linux"))]
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
     SystemTrayIcon, TrayCommand, enable_per_monitor_dpi_awareness, trim_process_working_set,
 };
 use frame_render::{
     Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile, GraphicsBackendPreference,
-    SceneAlignment, SceneAssetSource, SceneMonitorSurface, SceneQualityConfig, SceneRenderer,
-    compare_png_files,
+    SceneAssetSource, SceneRenderer, compare_png_files,
 };
+#[cfg(any(windows, target_os = "linux"))]
+use frame_render::{SceneAlignment, SceneMonitorSurface, SceneQualityConfig};
 
-use crate::{has_flag, install_ctrlc_flag, parse_opt_u64_flag, parse_str_flag, parse_u64_flag};
+use crate::{has_flag, parse_str_flag};
+#[cfg(any(windows, target_os = "linux"))]
+use crate::{install_ctrlc_flag, parse_opt_u64_flag, parse_u64_flag};
 
 /// `frame-tools render-scene <scene-dir-or-pkg> --out <out.png> [--size WxH] [--time 0.0] [--we-assets <path>]`
 pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
@@ -48,9 +59,14 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
     let demo_media = has_flag(args, "--demo-media");
     let demo_click = has_flag(args, "--demo-click");
     let demo_pointer_move = has_flag(args, "--demo-pointer-move");
+    let skip_text = has_flag(args, "--skip-text");
+    let use_saved_props = has_flag(args, "--use-saved-props");
 
     let cfg = GpuContextConfig {
+        #[cfg(windows)]
         backend: GraphicsBackendPreference::Dx12WithVulkanFallback,
+        #[cfg(not(windows))]
+        backend: GraphicsBackendPreference::Vulkan,
         dx12_presentation: Dx12PresentationMode::DirectCompositionVisual,
         power_profile: if high_perf {
             GpuPowerProfile::HighPerformance
@@ -72,9 +88,34 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
             assets = assets.with_user_property_overrides(preset_ov);
         }
     }
+    let mut quality = SceneQualityConfig {
+        skip_text,
+        ..SceneQualityConfig::default()
+    };
+    if use_saved_props {
+        let saved_settings =
+            frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+                .unwrap_or_default();
+        let mut overrides = saved_settings.property_overrides_for_path(&scene_path);
+        if let Some(ref pdir) = preset_dir {
+            overrides.extend(saved_settings.property_overrides_for_path(pdir));
+        }
+        if !overrides.is_empty() {
+            assets = assets.with_user_property_overrides(overrides);
+        }
+        let disp =
+            saved_settings.display_override_for_path(preset_dir.as_deref().unwrap_or(&scene_path));
+        quality.alignment = SceneAlignment::parse(&disp.alignment);
+        quality.color = frame_render::ColorAdjustments::from_display_override(&disp);
+    }
     let t0 = Instant::now();
-    let renderer = SceneRenderer::load_offscreen_for_viewport(&gpu, &assets, Some((width, height)))
-        .map_err(|e| e.to_string())?;
+    let renderer = SceneRenderer::load_offscreen_for_viewport_with_quality(
+        &gpu,
+        &assets,
+        Some((width, height)),
+        quality,
+    )
+    .map_err(|e| e.to_string())?;
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t1 = Instant::now();
@@ -97,6 +138,9 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
             album_title: "A Night at the Opera".to_string(),
             album_artist: "Queen".to_string(),
             state: AudioMediaPlaybackState::Playing,
+            position_sec: 42.0,
+            duration_sec: 354.0,
+            ..Default::default()
         });
         // Warm up fade-in scripts (e.g. `timerIn = 2.0s` + `fadeInDur = 0.5s`) before final capture.
         let mut t = 0.0f32;
@@ -161,6 +205,8 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
         gpu.summary().backend,
         gpu.supports_bc_compression()
     );
+    #[cfg(target_os = "linux")]
+    println!("GPU type   : {:?}", gpu.summary().device_type);
     println!("Ortho      : {}x{}", r.ortho_size.0, r.ortho_size.1);
     println!("Output     : {} ({width}x{height})", out_path.display());
     println!(
@@ -257,6 +303,7 @@ pub(crate) fn cmd_compare(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 struct SceneRenderBundle {
     // Field declaration order matters: drop surfaces & renderer before gpu!
     surfaces: HashMap<String, SceneMonitorSurface>,
@@ -264,6 +311,7 @@ struct SceneRenderBundle {
     gpu: GpuContext,
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 impl SceneRenderBundle {
     fn build(
         host: &DesktopHost,
@@ -278,36 +326,67 @@ impl SceneRenderBundle {
             .first()
             .ok_or_else(|| "no monitor windows created by DesktopHost".to_string())?;
 
-        // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
-        let first_surface = unsafe { GpuContext::create_surface_for_window(&instance, first_win) }
-            .map_err(|e| e.to_string())?;
-        let gpu =
-            GpuContext::new(instance, Some(&first_surface), gpu_cfg).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let use_blt = gpu_cfg.dx12_presentation == Dx12PresentationMode::BltSwapchain;
+        #[cfg(not(windows))]
+        let use_blt = false;
 
         let mut surfaces = HashMap::new();
         let first_dev = first_win.monitor().device_name.clone();
-        let first_ms = SceneMonitorSurface::new(
-            &gpu,
-            first_surface,
-            first_win.monitor().bounds.width(),
-            first_win.monitor().bounds.height(),
-        )
-        .map_err(|e| e.to_string())?;
+        let first_w = first_win.monitor().bounds.width();
+        let first_h = first_win.monitor().bounds.height();
+
+        let (gpu, first_ms) = if use_blt {
+            #[cfg(windows)]
+            {
+                let gpu = GpuContext::new(instance, None, gpu_cfg).map_err(|e| e.to_string())?;
+                let ms = SceneMonitorSurface::new_d3d11_blt(
+                    &gpu,
+                    first_win.hwnd_isize(),
+                    first_w,
+                    first_h,
+                )
+                .map_err(|e| e.to_string())?;
+                (gpu, ms)
+            }
+            #[cfg(not(windows))]
+            unreachable!()
+        } else {
+            // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
+            let first_surface =
+                unsafe { GpuContext::create_surface_for_window(&instance, first_win) }
+                    .map_err(|e| e.to_string())?;
+            let gpu = GpuContext::new(instance, Some(&first_surface), gpu_cfg)
+                .map_err(|e| e.to_string())?;
+            let ms = SceneMonitorSurface::new(&gpu, first_surface, first_w, first_h)
+                .map_err(|e| e.to_string())?;
+            (gpu, ms)
+        };
         let target_format = first_ms.format();
         surfaces.insert(first_dev.clone(), first_ms);
 
-        let mut max_w = first_win.monitor().bounds.width().max(1);
-        let mut max_h = first_win.monitor().bounds.height().max(1);
+        let mut max_w = first_w.max(1);
+        let mut max_h = first_h.max(1);
         for win in host.windows().iter().skip(1) {
             let dev = win.monitor().device_name.clone();
             let mw = win.monitor().bounds.width().max(1);
             let mh = win.monitor().bounds.height().max(1);
             max_w = max_w.max(mw);
             max_h = max_h.max(mh);
-            // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
-            let surf = unsafe { GpuContext::create_surface_for_window(gpu.instance(), win) }
-                .map_err(|e| e.to_string())?;
-            let ms = SceneMonitorSurface::new(&gpu, surf, mw, mh).map_err(|e| e.to_string())?;
+            let ms = if use_blt {
+                #[cfg(windows)]
+                {
+                    SceneMonitorSurface::new_d3d11_blt(&gpu, win.hwnd_isize(), mw, mh)
+                        .map_err(|e| e.to_string())?
+                }
+                #[cfg(not(windows))]
+                unreachable!()
+            } else {
+                // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
+                let surf = unsafe { GpuContext::create_surface_for_window(gpu.instance(), win) }
+                    .map_err(|e| e.to_string())?;
+                SceneMonitorSurface::new(&gpu, surf, mw, mh).map_err(|e| e.to_string())?
+            };
             surfaces.insert(dev, ms);
         }
 
@@ -326,6 +405,7 @@ impl SceneRenderBundle {
             quality = SceneQualityConfig::from_settings(&settings);
             let disp = settings.display_override_for_path(preset_dir.unwrap_or(scene_path));
             quality.alignment = SceneAlignment::parse(&disp.alignment);
+            quality.color = frame_render::ColorAdjustments::from_display_override(&disp);
             merged_overrides.extend(settings.property_overrides_for_path(scene_path));
             if let Some(pdir) = preset_dir {
                 merged_overrides.extend(settings.property_overrides_for_path(pdir));
@@ -374,12 +454,26 @@ impl SceneRenderBundle {
             if let Some(ms) = self.surfaces.get_mut(name) {
                 ms.resize(&self.gpu, w, h);
             } else {
-                // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
-                let surf =
-                    unsafe { GpuContext::create_surface_for_window(self.gpu.instance(), win) }
-                        .map_err(|e| e.to_string())?;
-                let ms =
-                    SceneMonitorSurface::new(&self.gpu, surf, w, h).map_err(|e| e.to_string())?;
+                #[cfg(windows)]
+                let use_blt =
+                    self.gpu.summary().dx12_presentation == Dx12PresentationMode::BltSwapchain;
+                #[cfg(not(windows))]
+                let use_blt = false;
+                let ms = if use_blt {
+                    #[cfg(windows)]
+                    {
+                        SceneMonitorSurface::new_d3d11_blt(&self.gpu, win.hwnd_isize(), w, h)
+                            .map_err(|e| e.to_string())?
+                    }
+                    #[cfg(not(windows))]
+                    unreachable!()
+                } else {
+                    // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
+                    let surf =
+                        unsafe { GpuContext::create_surface_for_window(self.gpu.instance(), win) }
+                            .map_err(|e| e.to_string())?;
+                    SceneMonitorSurface::new(&self.gpu, surf, w, h).map_err(|e| e.to_string())?
+                };
                 self.surfaces.insert(name.to_string(), ms);
             }
         }
@@ -388,6 +482,7 @@ impl SceneRenderBundle {
 }
 
 /// `frame-tools run-scene <scene-dir-or-pkg> [--fps 30] [--seconds N] [--we-assets <path>] [--synthetic] [--no-pause] [--high-perf] [--mute] [--volume 0..100]`
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let scene_path = args
         .first()
@@ -429,13 +524,26 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         crate::build_pause_policy(&saved_settings, FullscreenPauseScope::PerMonitor)
     };
 
+    let presentation_flag = parse_str_flag(args, "--presentation");
+    let backend_flag = parse_str_flag(args, "--backend");
+    let backend = resolve_graphics_backend(backend_flag)?;
+    let explicit_hwnd_or_vulkan = matches!(
+        presentation_flag.map(str::to_ascii_lowercase).as_deref(),
+        Some("hwnd" | "blt")
+    ) || backend == GraphicsBackendPreference::Vulkan;
+    let composition_hint = if explicit_hwnd_or_vulkan {
+        SurfaceCompositionHint::LayeredChild
+    } else {
+        SurfaceCompositionHint::DirectCompositionChild
+    };
+
     // Use lightweight per-frame `GetCursorPos` sampling instead of 1000 Hz `WM_INPUT`
     // interrupts so moving the mouse or dragging windows never wakes the host thread early
     // or causes uncapped FPS / GPU spikes.
     let mut ready_event = parse_str_flag(args, "--ready-event").map(str::to_string);
     let span_all = has_flag(args, "--span");
     let host_cfg = DesktopHostConfig {
-        composition_hint: SurfaceCompositionHint::DirectCompositionChild,
+        composition_hint,
         pause_policy,
         enable_raw_mouse_input: false,
         synthetic_host: synthetic,
@@ -444,10 +552,11 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         span_all_monitors: span_all,
     };
     let mut host = DesktopHost::new(host_cfg).map_err(|e| e.to_string())?;
+    let dx12_presentation = resolve_dx12_presentation(presentation_flag, host.embed_target().mode)?;
 
     let gpu_cfg = GpuContextConfig {
-        backend: GraphicsBackendPreference::Dx12,
-        dx12_presentation: Dx12PresentationMode::DirectCompositionVisual,
+        backend,
+        dx12_presentation,
         power_profile: if high_perf {
             GpuPowerProfile::HighPerformance
         } else {
@@ -468,10 +577,15 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     println!("Scene        : {}", scene_path.display());
     println!("DPI          : {dpi_status:?}");
     println!("Host Mode    : {:?}", host.embed_target().mode);
+    #[cfg(windows)]
+    let presentation = format!("{:?}", bundle.gpu.summary().dx12_presentation);
+    #[cfg(target_os = "linux")]
+    let presentation = "Wayland";
     println!(
-        "GPU          : {} ({:?}, format={:?}, BC={})",
+        "GPU          : {} ({:?}, present={}, format={:?}, BC={})",
         bundle.gpu.summary().name,
         bundle.gpu.summary().backend,
+        presentation,
         bundle.renderer.target_format(),
         bundle.gpu.supports_bc_compression()
     );
@@ -522,7 +636,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         .then(|| SceneSoundPlayer::start(sound_specs, if muted { 0.0 } else { master_vol }, muted));
     let mut other_audio_mon =
         (!synthetic && saved_settings.mute_on_other_audio && sound_player.is_some())
-            .then(OtherAudioMonitor::start);
+            .then(crate::start_other_audio_monitor);
     let scene_label = scene_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -538,6 +652,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         None
     };
     let mut manual_paused = false;
+    let free_vram_on_pause = saved_settings.pause_free_memory;
+    let mut paused_since: Option<Instant> = None;
+    let mut bundle_opt: Option<SceneRenderBundle> = Some(bundle);
     let start = Instant::now();
     let mut sim_time_sec = 0.0f32;
     let mut last_sim_tick: Option<Instant> = None;
@@ -555,7 +672,11 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut prev_cursor_xy: Option<(i32, i32)> = None;
     // Enable hardware-latched Raw Input button capture on-demand for interactive scenes
     // (either SceneScript cursor handlers or `g_PointerState` shaders such as `cursorripple`).
-    if !synthetic && bundle.renderer.needs_pointer_buttons() {
+    if !synthetic
+        && bundle_opt
+            .as_ref()
+            .is_some_and(|b| b.renderer.needs_pointer_buttons())
+    {
         let _ = host.enable_raw_mouse_input_now();
     }
     // Clear any latched primary-button state from before the wallpaper started.
@@ -615,15 +736,15 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                             if let Some(ref mut sp) = sound_player {
                                 sp.stop();
                             }
-                            drop(bundle);
-                            bundle = SceneRenderBundle::build(
+                            drop(bundle_opt.take());
+                            let mut rebuilt = SceneRenderBundle::build(
                                 &host,
                                 gpu_cfg,
                                 &scene_path,
                                 we_assets.as_deref(),
                                 preset_dir.as_deref(),
                             )?;
-                            let specs = bundle.renderer.take_sound_specs();
+                            let specs = rebuilt.renderer.take_sound_specs();
                             sound_player = (!specs.is_empty()).then(|| {
                                 SceneSoundPlayer::start(
                                     specs,
@@ -631,6 +752,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                                     manual_paused,
                                 )
                             });
+                            bundle_opt = Some(rebuilt);
                             media_rev = 0;
                             static_frame_painted = false;
                         }
@@ -653,13 +775,15 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 break 'run_loop;
             }
             if !ev.topology_diff.is_empty() || ev.explorer_reattached {
-                bundle.sync_with_host(&host)?;
+                if let Some(ref mut b) = bundle_opt {
+                    b.sync_with_host(&host)?;
+                }
                 static_frame_painted = false;
             }
-            if bundle.gpu.is_device_lost() {
+            if bundle_opt.as_ref().is_some_and(|b| b.gpu.is_device_lost()) {
                 println!("GPU device lost detected; recreating scene GPU context...");
-                drop(bundle);
-                bundle = SceneRenderBundle::build(
+                drop(bundle_opt.take());
+                let mut rebuilt = SceneRenderBundle::build(
                     &host,
                     gpu_cfg,
                     &scene_path,
@@ -667,18 +791,21 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                     preset_dir.as_deref(),
                 )?;
                 // Sound player owns its decoded tracks independently; drop redundant reloaded bytes.
-                let _ = bundle.renderer.take_sound_specs();
+                let _ = rebuilt.renderer.take_sound_specs();
+                bundle_opt = Some(rebuilt);
                 static_frame_painted = false;
             }
             if manual_paused || ev.all_monitors_paused() {
+                let since = *paused_since.get_or_insert(now);
                 if !windows_revealed {
                     // Paint one initial frame even if another window is maximized so the
                     // replacement wallpaper is already visible underneath before retiring the old worker.
-                    for win in host.windows() {
-                        let dev = &win.monitor().device_name;
-                        if let Some(surf) = bundle.surfaces.get(dev) {
-                            let _ =
-                                surf.render_scene_frame(&bundle.gpu, &bundle.renderer, 0.0, None);
+                    if let Some(ref b) = bundle_opt {
+                        for win in host.windows() {
+                            let dev = &win.monitor().device_name;
+                            if let Some(surf) = b.surfaces.get(dev) {
+                                let _ = surf.render_scene_frame(&b.gpu, &b.renderer, 0.0, None);
+                            }
                         }
                     }
                     host.reveal_windows();
@@ -698,8 +825,23 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                     if let Some(ref audio) = audio_capture {
                         audio.set_paused(true);
                     }
-                    bundle.renderer.run_script_gc();
-                    bundle.gpu.wait_idle();
+                    if let Some(ref b) = bundle_opt {
+                        b.renderer.run_script_gc();
+                        b.gpu.wait_idle();
+                    }
+                    trim_process_working_set();
+                }
+                // "Stop (free memory)" mode (#27): after 2s of continuous pause, drop the entire
+                // GPU bundle (surfaces, textures, render targets, wgpu device) to free 100% of VRAM.
+                if free_vram_on_pause
+                    && bundle_opt.is_some()
+                    && since.elapsed() >= Duration::from_secs(2)
+                {
+                    println!(
+                        "Free-memory pause mode: unloading scene GPU resources after 2s pause..."
+                    );
+                    bundle_opt = None;
+                    static_frame_painted = false;
                     trim_process_working_set();
                 }
                 if let Some(ref mut sp) = sound_player {
@@ -713,12 +855,30 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             }
             if was_all_paused {
                 was_all_paused = false;
+                paused_since = None;
                 static_frame_painted = false;
+                if bundle_opt.is_none() {
+                    println!("Resuming from free-memory pause: rebuilding scene GPU bundle...");
+                    let mut rebuilt = SceneRenderBundle::build(
+                        &host,
+                        gpu_cfg,
+                        &scene_path,
+                        we_assets.as_deref(),
+                        preset_dir.as_deref(),
+                    )?;
+                    let _ = rebuilt.renderer.take_sound_specs();
+                    bundle_opt = Some(rebuilt);
+                    media_rev = 0;
+                }
                 if let Some(ref audio) = audio_capture {
                     audio.set_paused(false);
                 }
             }
-            if static_frame_painted && bundle.renderer.is_strictly_static() {
+            if static_frame_painted
+                && bundle_opt
+                    .as_ref()
+                    .is_some_and(|b| b.renderer.is_strictly_static())
+            {
                 if let Some(ref mut sp) = sound_player {
                     let other_audio_active = other_audio_mon
                         .as_ref()
@@ -726,6 +886,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                     let eff_muted = muted || ev.app_rule_mute || other_audio_active;
                     sp.set_master_volume(if eff_muted { 0.0 } else { master_vol });
                     sp.set_paused(eff_muted);
+                    sp.tick();
                 }
                 last_sim_tick = None;
                 host.wait_for_events(500);
@@ -744,6 +905,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             }
         };
 
+        let Some(bundle) = bundle_opt.as_mut() else {
+            continue;
+        };
         let other_audio_active = other_audio_mon
             .as_ref()
             .is_some_and(OtherAudioMonitor::is_other_app_playing);
@@ -751,6 +915,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         if let Some(ref mut sp) = sound_player {
             sp.set_master_volume(if eff_muted { 0.0 } else { master_vol });
             sp.set_paused(eff_muted);
+            sp.tick();
         }
         // Advance `next_frame` cleanly (drift-free, never bursts multiple catch-up frames).
         let now = Instant::now();
@@ -890,7 +1055,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     }
     // Explicit teardown ordering: drop tray & wgpu surfaces/renderer/gpu BEFORE DesktopHost HWNDs.
     drop(tray);
-    drop(bundle);
+    drop(bundle_opt);
     drop(host);
 
     println!(
@@ -906,4 +1071,124 @@ fn parse_size_flag(args: &[String], flag: &str) -> Option<(u32, u32)> {
     let w = w.trim().parse::<u32>().ok()?;
     let h = h.trim().parse::<u32>().ok()?;
     (w > 0 && h > 0).then_some((w, h))
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn resolve_graphics_backend(
+    flag: Option<&str>,
+) -> Result<GraphicsBackendPreference, String> {
+    match flag.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("auto") => {
+            #[cfg(windows)]
+            {
+                Ok(GraphicsBackendPreference::Dx12)
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(GraphicsBackendPreference::Vulkan)
+            }
+        }
+        Some("dx12") => Ok(GraphicsBackendPreference::Dx12),
+        Some("vulkan") => Ok(GraphicsBackendPreference::Vulkan),
+        Some(other) => Err(format!(
+            "invalid --backend `{other}` (use auto|dx12|vulkan)"
+        )),
+    }
+}
+
+/// Chooses the DX12 swapchain presentation strategy.
+///
+/// On Windows 11 24H2 `RaisedDesktopProgmanChild` (where our child HWND has
+/// `WS_EX_NOREDIRECTIONBITMAP`), `DirectCompositionVisual` (`DxgiFromVisual`) is required so
+/// `SHELLDLL_DefView` desktop icons compose cleanly above the wallpaper.
+///
+/// On classic Windows 10 / Windows 11 <=23H2 (`ClassicWorkerWSibling`), the child HWND lives
+/// inside a sibling `WorkerW` without `WS_EX_NOREDIRECTIONBITMAP`; using a DirectComposition
+/// visual swapchain there can trigger DWM/driver plane arbitration flickers over app windows
+/// on multi-monitor setups (see issue #30), so default to `HwndSwapchain` (`DxgiFromHwnd`).
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn resolve_dx12_presentation(
+    flag: Option<&str>,
+    mode: frame_desktop_host::EmbeddingMode,
+) -> Result<Dx12PresentationMode, String> {
+    match flag.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("auto") => {
+            #[cfg(windows)]
+            {
+                match mode {
+                    frame_desktop_host::EmbeddingMode::RaisedDesktopProgmanChild => {
+                        Ok(Dx12PresentationMode::DirectCompositionVisual)
+                    }
+                    frame_desktop_host::EmbeddingMode::ClassicWorkerWSibling
+                    | frame_desktop_host::EmbeddingMode::ProgmanChildWorkerWFallback => {
+                        Ok(Dx12PresentationMode::HwndSwapchain)
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = mode;
+                Ok(Dx12PresentationMode::DirectCompositionVisual)
+            }
+        }
+        Some("visual") => Ok(Dx12PresentationMode::DirectCompositionVisual),
+        Some("hwnd") => Ok(Dx12PresentationMode::HwndSwapchain),
+        Some("blt") => Ok(Dx12PresentationMode::BltSwapchain),
+        Some(other) => Err(format!(
+            "invalid --presentation `{other}` (use auto|visual|hwnd|blt)"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn auto_presentation_uses_hwnd_on_classic_win10_and_visual_on_24h2() {
+        use frame_desktop_host::EmbeddingMode;
+
+        assert_eq!(
+            resolve_dx12_presentation(None, EmbeddingMode::RaisedDesktopProgmanChild),
+            Ok(Dx12PresentationMode::DirectCompositionVisual)
+        );
+        assert_eq!(
+            resolve_dx12_presentation(Some("auto"), EmbeddingMode::ClassicWorkerWSibling),
+            Ok(Dx12PresentationMode::HwndSwapchain)
+        );
+        assert_eq!(
+            resolve_dx12_presentation(None, EmbeddingMode::ProgmanChildWorkerWFallback),
+            Ok(Dx12PresentationMode::HwndSwapchain)
+        );
+        assert_eq!(
+            resolve_dx12_presentation(Some("visual"), EmbeddingMode::ClassicWorkerWSibling),
+            Ok(Dx12PresentationMode::DirectCompositionVisual)
+        );
+        assert_eq!(
+            resolve_dx12_presentation(Some("hwnd"), EmbeddingMode::RaisedDesktopProgmanChild),
+            Ok(Dx12PresentationMode::HwndSwapchain)
+        );
+        assert_eq!(
+            resolve_dx12_presentation(Some("blt"), EmbeddingMode::ClassicWorkerWSibling),
+            Ok(Dx12PresentationMode::BltSwapchain)
+        );
+        assert!(
+            resolve_dx12_presentation(Some("bogus"), EmbeddingMode::ClassicWorkerWSibling).is_err()
+        );
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn graphics_backend_flag_parses_overrides() {
+        assert_eq!(
+            resolve_graphics_backend(Some("dx12")),
+            Ok(GraphicsBackendPreference::Dx12)
+        );
+        assert_eq!(
+            resolve_graphics_backend(Some("VULKAN")),
+            Ok(GraphicsBackendPreference::Vulkan)
+        );
+        assert!(resolve_graphics_backend(Some("opengl")).is_err());
+    }
 }

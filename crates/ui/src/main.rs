@@ -57,12 +57,21 @@ fn init_logging() {
     }
 }
 
+fn install_panic_logging() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("unhandled panic: {info}");
+        default_hook(info);
+    }));
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(not(debug_assertions))]
     attach_parent_console_if_cli(&args);
 
     init_logging();
+    install_panic_logging();
     if args.iter().any(|a| a == "--probe-workshop") {
         let q = frame_ui::workshop::WorkshopQuery {
             sort: "trend".to_string(),
@@ -95,7 +104,7 @@ fn main() {
     }
     if args.iter().any(|a| a == "--probe-sources") {
         let mut failed = false;
-        for src in ["wallhaven", "nasa", "wikimedia"] {
+        for src in ["wallhaven", "nasa", "wikimedia", "motionbgs", "wallsflow"] {
             let q = frame_ui::sources::ExternalSourceQuery {
                 source: src.to_string(),
                 search: String::new(),
@@ -189,9 +198,33 @@ fn main() {
     match start_res.and_then(UiApp::run) {
         Ok(()) => {}
         Err(err) => {
+            tracing::error!("fatal frame-ui error: {err}");
             eprintln!("frame-ui error: {err}");
+            #[cfg(not(debug_assertions))]
+            show_fatal_error_dialog(&err);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn show_fatal_error_dialog(err: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::PCWSTR;
+
+    let title: Vec<u16> = "frame-rust\0".encode_utf16().collect();
+    let body_text = format!(
+        "frame-rust could not open its window:\n\n{err}\n\nMake sure Microsoft Edge WebView2 Runtime is installed and check %LOCALAPPDATA%\\frame-rust\\logs\\frame-rust.log."
+    );
+    let body: Vec<u16> = body_text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Both UTF-16 slices are NUL-terminated for the synchronous `MessageBoxW` call.
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR::from_raw(body.as_ptr()),
+            PCWSTR::from_raw(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 

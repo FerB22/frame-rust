@@ -27,15 +27,16 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
-    HICON, HMENU, HWND_MESSAGE, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MENUINFO, MF_DISABLED,
-    MF_ENABLED, MF_GRAYED, MF_OWNERDRAW, MIM_BACKGROUND, MIM_STYLE, MNS_NOCHECK, PM_REMOVE,
-    PeekMessageW, PostMessageW, RegisterClassW, SetForegroundWindow, SetMenuInfo,
+    HICON, HMENU, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MENUINFO, MF_DISABLED, MF_ENABLED,
+    MF_GRAYED, MF_OWNERDRAW, MIM_BACKGROUND, MIM_STYLE, MNS_NOCHECK, PM_REMOVE, PeekMessageW,
+    PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetMenuInfo,
     SetWindowLongPtrW, TPM_LEFTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DRAWITEM,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MEASUREITEM, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_DRAWITEM, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_MEASUREITEM, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
+pub use crate::TrayCommand;
 use crate::error::{Result, last_win32_err, win32_err};
 use crate::raii::{OwnedHwnd, WindowClassGuard};
 
@@ -58,21 +59,40 @@ const COLOR_MENU_CHECK: COLORREF = COLORREF(0x00E0_E0E0); // #e0e0e0
 
 static NEXT_TRAY_CLASS_ID: AtomicUsize = AtomicUsize::new(1);
 
-/// User action triggered from the Windows system tray icon menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayCommand {
-    /// User clicked "Open frame-rust" or double-clicked the tray icon in UI mode.
-    OpenUi,
-    /// User clicked "Next Wallpaper" in UI mode.
-    NextWallpaper,
-    /// User clicked "Pause Wallpaper" / "Resume Wallpaper".
-    TogglePause,
-    /// User clicked "Mute Audio" / "Unmute Audio".
-    ToggleMute,
-    /// User clicked "Reload Wallpaper".
-    Reload,
-    /// User clicked "Exit frame-rust".
-    Exit,
+/// User-visible native tray menu labels. English defaults match the historical menu text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayLabels {
+    /// Primary menu item reopening the UI window.
+    pub open_ui: String,
+    /// Pause toggle label when playback is running.
+    pub pause: String,
+    /// Pause toggle label when playback is paused.
+    pub resume: String,
+    /// Mute toggle label when audio is unmuted.
+    pub mute: String,
+    /// Mute toggle label when audio is muted.
+    pub unmute: String,
+    /// Advance to the next playlist/library wallpaper.
+    pub next_wallpaper: String,
+    /// Reload the active wallpaper.
+    pub reload: String,
+    /// Exit the application.
+    pub exit: String,
+}
+
+impl Default for TrayLabels {
+    fn default() -> Self {
+        Self {
+            open_ui: "Open frame-rust".to_string(),
+            pause: "Pause".to_string(),
+            resume: "Resume".to_string(),
+            mute: "Mute".to_string(),
+            unmute: "Unmute".to_string(),
+            next_wallpaper: "Next Wallpaper".to_string(),
+            reload: "Reload".to_string(),
+            exit: "Exit".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +119,10 @@ struct TraySharedState {
     has_ui: bool,
     paused: bool,
     muted: bool,
+    labels: TrayLabels,
+    tooltip: String,
+    taskbar_created_msg: u32,
+    needs_readd: bool,
     queue: VecDeque<TrayCommand>,
     active_menu: Option<ActiveMenuRenderState>,
 }
@@ -226,21 +250,35 @@ pub struct SystemTrayIcon {
 impl SystemTrayIcon {
     /// Creates a hidden `HWND_MESSAGE` owner window and registers the tray icon with `tooltip`.
     pub fn new(tooltip: &str) -> Result<Self> {
-        Self::new_internal(tooltip, false, None)
+        Self::new_internal(tooltip, false, None, TrayLabels::default())
     }
 
     /// Creates a tray icon configured for the desktop GUI app (`Open frame-rust` menu item and
     /// left double-click reopening the UI window).
     pub fn new_with_ui(tooltip: &str) -> Result<Self> {
-        Self::new_internal(tooltip, true, None)
+        Self::new_internal(tooltip, true, None, TrayLabels::default())
     }
 
     /// Creates a UI-mode tray icon rendered from custom PNG bytes (`tray.png`) when provided.
     pub fn new_with_ui_and_icon(tooltip: &str, custom_icon_png: Option<&[u8]>) -> Result<Self> {
-        Self::new_internal(tooltip, true, custom_icon_png)
+        Self::new_internal(tooltip, true, custom_icon_png, TrayLabels::default())
     }
 
-    fn new_internal(tooltip: &str, has_ui: bool, custom_icon_png: Option<&[u8]>) -> Result<Self> {
+    /// Creates a UI-mode tray icon with caller-supplied localized menu labels.
+    pub fn new_with_ui_and_icon_and_labels(
+        tooltip: &str,
+        custom_icon_png: Option<&[u8]>,
+        labels: TrayLabels,
+    ) -> Result<Self> {
+        Self::new_internal(tooltip, true, custom_icon_png, labels)
+    }
+
+    fn new_internal(
+        tooltip: &str,
+        has_ui: bool,
+        custom_icon_png: Option<&[u8]>,
+        labels: TrayLabels,
+    ) -> Result<Self> {
         // SAFETY: `GetModuleHandleW(None)` returns the calling executable's `HMODULE`.
         let hmodule = unsafe { GetModuleHandleW(None) }
             .map_err(|e| win32_err("GetModuleHandleW(tray)", e))?;
@@ -263,26 +301,38 @@ impl SystemTrayIcon {
         // SAFETY: `class_name_wide` was just registered against `hinstance`.
         let class_guard = unsafe { WindowClassGuard::new(class_name_wide, hinstance) };
 
+        let taskbar_created_wide = encode_wide("TaskbarCreated");
+        // SAFETY: `taskbar_created_wide` is NUL-terminated UTF-16.
+        let taskbar_created_msg =
+            unsafe { RegisterWindowMessageW(PCWSTR::from_raw(taskbar_created_wide.as_ptr())) };
+
         let state = Box::new(RefCell::new(TraySharedState {
             has_ui,
             paused: false,
             muted: false,
+            labels,
+            tooltip: tooltip.to_string(),
+            taskbar_created_msg,
+            needs_readd: false,
             queue: VecDeque::new(),
             active_menu: None,
         }));
 
-        // SAFETY: Creating a message-only window (`HWND_MESSAGE`) using our registered class.
+        // Use a hidden top-level `WS_OVERLAPPED` window (never shown, 0x0) rather than
+        // `HWND_MESSAGE` so Windows delivers the `TaskbarCreated` broadcast when Explorer starts
+        // after logon or restarts, allowing the tray icon to auto-register reliably.
+        // SAFETY: Creating a hidden top-level window using our registered class.
         let raw_hwnd = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class_guard.as_pcwstr(),
                 PCWSTR::null(),
-                WINDOW_STYLE(0),
+                WS_OVERLAPPED,
                 0,
                 0,
                 0,
                 0,
-                Some(HWND_MESSAGE),
+                None,
                 None,
                 Some(hinstance),
                 None,
@@ -311,7 +361,9 @@ impl SystemTrayIcon {
         // SAFETY: `nid` has `cbSize == size_of::<NOTIFYICONDATAW>()` and valid `hWnd`.
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
         if !added {
-            return Err(last_win32_err("Shell_NotifyIconW(NIM_ADD)"));
+            // Early Windows logon can run before `Shell_TrayWnd` is ready; keep the tray owner
+            // alive and let `TaskbarCreated` / `poll_commands()` retry `NIM_ADD` cleanly.
+            tracing::warn!("Shell_NotifyIconW(NIM_ADD) deferred; will retry when taskbar is ready");
         }
 
         Ok(Self {
@@ -319,8 +371,13 @@ impl SystemTrayIcon {
             custom_icon,
             _class_guard: class_guard,
             state,
-            icon_added: true,
+            icon_added: added,
         })
+    }
+
+    /// Replaces the native menu labels (e.g. after switching UI language).
+    pub fn set_labels(&mut self, labels: TrayLabels) {
+        self.state.borrow_mut().labels = labels;
     }
 
     /// Updates menu checkmarks (`paused`, `muted`) and refreshes the tray tooltip text.
@@ -329,14 +386,19 @@ impl SystemTrayIcon {
             let mut st = self.state.borrow_mut();
             st.paused = paused;
             st.muted = muted;
+            st.tooltip.clear();
+            st.tooltip.push_str(tooltip);
         }
         let icon_override = self.custom_icon.as_ref().map(|i| i.0);
-        if self.icon_added
-            && let Ok(nid) = build_notify_icon_data(self.hwnd.raw(), tooltip, icon_override)
-        {
-            // SAFETY: `nid` is properly sized and references our live tray icon.
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if let Ok(nid) = build_notify_icon_data(self.hwnd.raw(), tooltip, icon_override) {
+            if self.icon_added {
+                // SAFETY: `nid` is properly sized and references our live tray icon.
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+            } else {
+                // SAFETY: `nid` is properly sized; retry `NIM_ADD` once taskbar is available.
+                self.icon_added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
             }
         }
     }
@@ -349,6 +411,18 @@ impl SystemTrayIcon {
             while PeekMessageW(&mut msg, Some(self.hwnd.raw()), 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+        }
+        let (needs_readd, tooltip) = {
+            let mut st = self.state.borrow_mut();
+            let flag = std::mem::take(&mut st.needs_readd);
+            (flag || !self.icon_added, st.tooltip.clone())
+        };
+        if needs_readd {
+            let icon_override = self.custom_icon.as_ref().map(|i| i.0);
+            if let Ok(nid) = build_notify_icon_data(self.hwnd.raw(), &tooltip, icon_override) {
+                // SAFETY: `nid` is properly sized and re-registers the icon after early boot or Explorer restart.
+                self.icon_added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
             }
         }
         let mut st = self.state.borrow_mut();
@@ -426,7 +500,12 @@ fn dpi_at_point(pt: POINT) -> u32 {
     96
 }
 
-fn build_menu_items(has_ui: bool, paused: bool, muted: bool) -> Vec<TrayMenuItem> {
+fn build_menu_items(
+    has_ui: bool,
+    paused: bool,
+    muted: bool,
+    labels: &TrayLabels,
+) -> Vec<TrayMenuItem> {
     let mut items = Vec::with_capacity(8);
     if has_ui {
         items.push(TrayMenuItem {
@@ -434,7 +513,7 @@ fn build_menu_items(has_ui: bool, paused: bool, muted: bool) -> Vec<TrayMenuItem
             is_separator: false,
             is_primary: true,
             checked: false,
-            label: encode_wide("Open frame-rust"),
+            label: encode_wide(&labels.open_ui),
         });
         items.push(TrayMenuItem {
             id: 0,
@@ -449,14 +528,18 @@ fn build_menu_items(has_ui: bool, paused: bool, muted: bool) -> Vec<TrayMenuItem
         is_separator: false,
         is_primary: false,
         checked: paused,
-        label: encode_wide(if paused { "Resume" } else { "Pause" }),
+        label: encode_wide(if paused {
+            &labels.resume
+        } else {
+            &labels.pause
+        }),
     });
     items.push(TrayMenuItem {
         id: CMD_TOGGLE_MUTE,
         is_separator: false,
         is_primary: false,
         checked: muted,
-        label: encode_wide(if muted { "Unmute" } else { "Mute" }),
+        label: encode_wide(if muted { &labels.unmute } else { &labels.mute }),
     });
     if has_ui {
         items.push(TrayMenuItem {
@@ -464,7 +547,7 @@ fn build_menu_items(has_ui: bool, paused: bool, muted: bool) -> Vec<TrayMenuItem
             is_separator: false,
             is_primary: false,
             checked: false,
-            label: encode_wide("Next Wallpaper"),
+            label: encode_wide(&labels.next_wallpaper),
         });
     }
     items.push(TrayMenuItem {
@@ -472,7 +555,7 @@ fn build_menu_items(has_ui: bool, paused: bool, muted: bool) -> Vec<TrayMenuItem
         is_separator: false,
         is_primary: false,
         checked: false,
-        label: encode_wide("Reload"),
+        label: encode_wide(&labels.reload),
     });
     items.push(TrayMenuItem {
         id: 0,
@@ -486,7 +569,7 @@ fn build_menu_items(has_ui: bool, paused: bool, muted: bool) -> Vec<TrayMenuItem
         is_separator: false,
         is_primary: false,
         checked: false,
-        label: encode_wide("Exit"),
+        label: encode_wide(&labels.exit),
     });
     items
 }
@@ -536,6 +619,14 @@ unsafe extern "system" fn tray_wnd_proc(
                     return LRESULT(1);
                 }
             }
+        }
+
+        if let Ok(mut st) = state_cell.try_borrow_mut()
+            && st.taskbar_created_msg != 0
+            && msg == st.taskbar_created_msg
+        {
+            st.needs_readd = true;
+            return LRESULT(0);
         }
 
         if msg == WM_TRAY_CALLBACK {
@@ -658,11 +749,11 @@ fn show_dark_tray_menu(hwnd: HWND, state_cell: &RefCell<TraySharedState>) -> Opt
     }
     let dpi = dpi_at_point(pt);
 
-    let (has_ui, paused, muted) = {
+    let (has_ui, paused, muted, labels) = {
         let st = state_cell.borrow();
-        (st.has_ui, st.paused, st.muted)
+        (st.has_ui, st.paused, st.muted, st.labels.clone())
     };
-    let items = build_menu_items(has_ui, paused, muted);
+    let items = build_menu_items(has_ui, paused, muted, &labels);
     let item_count = items.len();
 
     let render_state = ActiveMenuRenderState {
@@ -766,7 +857,7 @@ mod tests {
 
     #[test]
     fn dark_tray_menu_items_reflect_ui_pause_and_mute_state() {
-        let items = build_menu_items(true, true, true);
+        let items = build_menu_items(true, true, true, &TrayLabels::default());
         assert_eq!(items.len(), 8);
         assert_eq!(items[0].id, CMD_OPEN_UI);
         assert!(items[0].is_primary);
@@ -777,5 +868,36 @@ mod tests {
         assert!(items[3].checked);
         assert_eq!(items[4].id, CMD_NEXT_WALLPAPER);
         assert_eq!(items[7].id, CMD_EXIT);
+    }
+
+    #[test]
+    fn tray_labels_default_to_english_and_accept_localized_overrides() {
+        let defaults = TrayLabels::default();
+        assert_eq!(defaults.open_ui, "Open frame-rust");
+        assert_eq!(defaults.pause, "Pause");
+        assert_eq!(defaults.resume, "Resume");
+        assert_eq!(defaults.mute, "Mute");
+        assert_eq!(defaults.unmute, "Unmute");
+        assert_eq!(defaults.next_wallpaper, "Next Wallpaper");
+        assert_eq!(defaults.reload, "Reload");
+        assert_eq!(defaults.exit, "Exit");
+
+        let localized = TrayLabels {
+            open_ui: "打开 frame-rust".to_string(),
+            pause: "暂停".to_string(),
+            resume: "继续".to_string(),
+            mute: "静音".to_string(),
+            unmute: "取消静音".to_string(),
+            next_wallpaper: "下一张壁纸".to_string(),
+            reload: "重新加载".to_string(),
+            exit: "退出".to_string(),
+        };
+        let items = build_menu_items(true, false, false, &localized);
+        assert_eq!(items[0].label, encode_wide("打开 frame-rust"));
+        assert_eq!(items[2].label, encode_wide("暂停"));
+        assert_eq!(items[3].label, encode_wide("静音"));
+        assert_eq!(items[4].label, encode_wide("下一张壁纸"));
+        assert_eq!(items[5].label, encode_wide("重新加载"));
+        assert_eq!(items[7].label, encode_wide("退出"));
     }
 }

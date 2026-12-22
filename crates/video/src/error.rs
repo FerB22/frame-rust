@@ -6,6 +6,9 @@ use std::path::PathBuf;
 /// Errors returned by dynamic `libmpv` loading and video playback operations.
 #[derive(Debug)]
 pub enum VideoError {
+    /// Native video playback is unavailable on this platform.
+    #[cfg(not(windows))]
+    UnsupportedPlatform,
     /// No `libmpv-2.dll` / `mpv-2.dll` binary could be loaded from any candidate path.
     LibraryNotFound {
         /// Ordered list of locations checked.
@@ -42,11 +45,20 @@ pub enum VideoError {
     InteriorNul(String),
     /// The target video file does not exist on disk.
     MediaFileNotFound(PathBuf),
+    /// The named feature has no implementation on this operating system yet.
+    Unsupported(&'static str),
+    /// Setting up or running the render backend (EGL surface, mpv render context) failed.
+    Render(String),
 }
 
 impl fmt::Display for VideoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(not(windows))]
+            Self::UnsupportedPlatform => {
+                f.write_str("native video playback is unsupported on this platform")
+            }
+            #[cfg(windows)]
             Self::LibraryNotFound {
                 searched,
                 last_error,
@@ -61,6 +73,25 @@ impl fmt::Display for VideoError {
                 )?;
                 writeln!(f, "Searched locations:")?;
                 for p in searched {
+                    writeln!(f, "  - {}", p.display())?;
+                }
+                write!(f, "Last loader error: {last_error}")
+            }
+            #[cfg(not(windows))]
+            Self::LibraryNotFound {
+                searched,
+                last_error,
+            } => {
+                writeln!(f, "Could not load libmpv (`libmpv.so.2` / `libmpv.so`).")?;
+                writeln!(
+                    f,
+                    "Install it (Ubuntu: `sudo apt install libmpv2`), or point `FRAME_MPV_DLL` / `--mpv-dll <path>` at a libmpv shared library."
+                )?;
+                writeln!(f, "Searched locations:")?;
+                for p in searched
+                    .iter()
+                    .filter(|p| p.extension().is_none_or(|ext| ext != "dll"))
+                {
                     writeln!(f, "  - {}", p.display())?;
                 }
                 write!(f, "Last loader error: {last_error}")
@@ -87,6 +118,8 @@ impl fmt::Display for VideoError {
             Self::MediaFileNotFound(path) => {
                 write!(f, "Video media file not found: `{}`", path.display())
             }
+            Self::Unsupported(feature) => write!(f, "{feature} is not supported on Linux yet"),
+            Self::Render(reason) => write!(f, "Video render backend error: {reason}"),
         }
     }
 }
@@ -95,3 +128,44 @@ impl std::error::Error for VideoError {}
 
 /// Convenience result alias for `frame-video`.
 pub type Result<T> = std::result::Result<T, VideoError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_displays_linux_message() {
+        assert_eq!(
+            VideoError::Unsupported("x").to_string(),
+            "x is not supported on Linux yet"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn missing_library_message_uses_linux_wording() {
+        let text = VideoError::LibraryNotFound {
+            searched: vec![
+                PathBuf::from("/custom/libmpv.so.2"),
+                PathBuf::from("libmpv-2.dll"),
+                PathBuf::from("libmpv.so.2"),
+            ],
+            last_error: "dlopen failed".to_owned(),
+        }
+        .to_string();
+        assert!(text.contains("sudo apt install libmpv2"));
+        assert!(text.contains("  - /custom/libmpv.so.2"));
+        assert!(text.contains("  - libmpv.so.2"));
+        assert!(text.contains("Last loader error: dlopen failed"));
+        assert!(!text.contains(".dll"));
+        assert!(!text.contains("-Dgpl=false"));
+    }
+
+    #[test]
+    fn render_error_displays_the_reason() {
+        assert_eq!(
+            VideoError::Render("no EGL".to_owned()).to_string(),
+            "Video render backend error: no EGL"
+        );
+    }
+}

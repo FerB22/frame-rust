@@ -2,34 +2,56 @@
 //! benchmarks, Phase 1 animated color runner, Phase 2 video runner, and future format tools).
 
 mod live2d;
+#[cfg(windows)]
+mod music;
+#[cfg(windows)]
 mod phase3;
 mod phase4a;
 mod phase4b;
 mod phase5;
+#[cfg(windows)]
+mod stream;
 
+#[cfg(any(windows, target_os = "linux"))]
 use std::collections::HashMap;
 use std::env;
+#[cfg(any(windows, target_os = "linux"))]
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::Arc;
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(windows, target_os = "linux"))]
 use std::thread;
+#[cfg(any(windows, target_os = "linux"))]
 use std::time::{Duration, Instant};
 
+#[cfg(any(windows, target_os = "linux"))]
 use frame_audio::OtherAudioMonitor;
+#[cfg(any(windows, target_os = "linux"))]
 use frame_desktop_host::{
     AppPauseRule, AppRuleBehavior, DesktopHost, DesktopHostConfig, FullscreenPauseScope,
-    MonitorInfo, PausePolicy, PixelRect, SurfaceCompositionHint, Synthetic24h2Host,
-    WallpaperWindow, enable_per_monitor_dpi_awareness, enumerate_monitors,
-    inspect_desktop_hierarchy, list_top_level_shell_windows, probe_and_prepare_desktop,
-    refresh_desktop_surface,
+    PausePolicy, SurfaceCompositionHint, WallpaperWindow,
 };
+#[cfg(windows)]
+use frame_desktop_host::{
+    MonitorInfo, PixelRect, Synthetic24h2Host, enable_per_monitor_dpi_awareness,
+    enumerate_monitors, inspect_desktop_hierarchy, list_top_level_shell_windows,
+    probe_and_prepare_desktop, refresh_desktop_surface,
+};
+#[cfg(any(windows, target_os = "linux"))]
 use frame_render::{
     AnimatedColorPipeline, Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile,
     GraphicsBackendPreference, MonitorSurface,
 };
+#[cfg(any(windows, target_os = "linux"))]
 use frame_scene::WallpaperProject;
-use frame_video::{MpvLibrary, MpvRenderBackend, VideoPlayer, VideoPlayerConfig, VideoScaleMode};
+#[cfg(any(windows, target_os = "linux"))]
+use frame_video::{
+    MpvLibrary, MpvRenderBackend, VideoPlayer, VideoPlayerConfig, VideoScaleMode,
+    VideoScalingQuality,
+};
 
 fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|info| {
@@ -50,14 +72,26 @@ fn main() -> ExitCode {
     let cmd = args.first().map(String::as_str).unwrap_or("help");
 
     let result = match cmd {
+        #[cfg(windows)]
         "probe-desktop" => cmd_probe_desktop(),
+        #[cfg(windows)]
         "test-gdi-embed" => {
             let secs = parse_u64_flag(&args[1..], "--seconds", 2);
             cmd_test_gdi_embed(secs)
         }
+        #[cfg(windows)]
         "bench-wgpu-24h2" => cmd_bench_wgpu_24h2(),
+        #[cfg(any(windows, target_os = "linux"))]
         "run-color" => cmd_run_color(&args[1..]),
+        #[cfg(any(windows, target_os = "linux"))]
         "run-video" => cmd_run_video(&args[1..]),
+        #[cfg(any(windows, target_os = "linux"))]
+        "video-thumb" => cmd_video_thumb(&args[1..]),
+        #[cfg(windows)]
+        "run-stream" => stream::cmd_run_stream(&args[1..]),
+        #[cfg(windows)]
+        "probe-libmpv" => stream::cmd_probe_libmpv(&args[1..]),
+        #[cfg(windows)]
         "bench-video" => cmd_bench_video(&args[1..]),
         "pkg-extract" => phase4a::cmd_pkg_extract(&args[1..]),
         "tex-to-png" => phase4a::cmd_tex_to_png(&args[1..]),
@@ -65,16 +99,36 @@ fn main() -> ExitCode {
         "shader-audit" => phase4a::cmd_shader_audit(&args[1..]),
         "render-scene" => phase4b::cmd_render_scene(&args[1..]),
         "compare" => phase4b::cmd_compare(&args[1..]),
+        #[cfg(any(windows, target_os = "linux"))]
         "run-scene" => phase4b::cmd_run_scene(&args[1..]),
         "render-live2d" => live2d::cmd_render_live2d(&args[1..]),
+        #[cfg(any(windows, target_os = "linux"))]
         "run-live2d" => live2d::cmd_run_live2d(&args[1..]),
+        #[cfg(windows)]
+        "run-music" => music::cmd_run_music(&args[1..]),
+        #[cfg(windows)]
         "run-web" => phase3::cmd_run_web(&args[1..]),
+        #[cfg(windows)]
         "test-web-shim" => phase3::cmd_test_web_shim(&args[1..]),
+        #[cfg(windows)]
         "probe-audio" => cmd_probe_audio(&args[1..]),
         "list-library" => phase5::cmd_list_library(&args[1..]),
         "show-config" => phase5::cmd_show_config(&args[1..]),
+        #[cfg(windows)]
         "run-app" => phase5::cmd_run_app(&args[1..]),
+        #[cfg(windows)]
         "run-wallpaper" => phase5::cmd_run_wallpaper(&args[1..]),
+        #[cfg(all(not(windows), not(target_os = "linux")))]
+        "probe-desktop" | "test-gdi-embed" | "bench-wgpu-24h2" | "run-color" | "run-video"
+        | "video-thumb" | "bench-video" | "run-scene" | "run-live2d" | "run-music" | "run-web"
+        | "test-web-shim" | "probe-audio" | "run-app" | "run-wallpaper" => Err(format!(
+            "{cmd} is unsupported on this platform; only headless commands are available"
+        )),
+        #[cfg(target_os = "linux")]
+        "probe-desktop" | "test-gdi-embed" | "bench-wgpu-24h2" | "bench-video" | "run-music"
+        | "run-web" | "test-web-shim" | "probe-audio" | "run-app" | "run-wallpaper" => Err(
+            format!("{cmd} is unsupported on this platform; only headless commands are available"),
+        ),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -108,6 +162,7 @@ pub(crate) fn parse_u64_flag(args: &[String], flag: &str, default_val: u64) -> u
     default_val
 }
 
+#[cfg(any(windows, target_os = "linux", test))]
 pub(crate) fn parse_opt_u64_flag(args: &[String], flag: &str) -> Option<u64> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -137,6 +192,7 @@ pub(crate) fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn install_ctrlc_flag() -> Result<Arc<AtomicBool>, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_handler = Arc::clone(&stop);
@@ -147,6 +203,7 @@ pub(crate) fn install_ctrlc_flag() -> Result<Arc<AtomicBool>, String> {
     Ok(stop)
 }
 
+#[cfg(windows)]
 fn cmd_probe_desktop() -> Result<(), String> {
     let dpi_set = enable_per_monitor_dpi_awareness();
     println!("PerMonitorV2 DPI awareness enabled: {dpi_set}");
@@ -194,6 +251,7 @@ fn cmd_probe_desktop() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn cmd_test_gdi_embed(seconds: u64) -> Result<(), String> {
     let _ = enable_per_monitor_dpi_awareness();
     let monitors = enumerate_monitors().map_err(|e| e.to_string())?;
@@ -235,6 +293,7 @@ fn cmd_test_gdi_embed(seconds: u64) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn cmd_bench_wgpu_24h2() -> Result<(), String> {
     let _ = enable_per_monitor_dpi_awareness();
     let bounds = PixelRect::new(0, 0, 1280, 720);
@@ -393,12 +452,14 @@ fn cmd_bench_wgpu_24h2() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 struct RenderBundle {
     gpu: GpuContext,
     pipeline: AnimatedColorPipeline,
     surfaces: HashMap<String, MonitorSurface>,
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 impl RenderBundle {
     fn build(host: &DesktopHost, gpu_cfg: GpuContextConfig) -> Result<Self, String> {
         let windows = host.windows();
@@ -487,6 +548,7 @@ impl RenderBundle {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 fn cmd_run_color(args: &[String]) -> Result<(), String> {
     let fps = parse_u64_flag(args, "--fps", 30).clamp(1, 240);
     let max_seconds = parse_opt_u64_flag(args, "--seconds");
@@ -542,7 +604,10 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
     let mut host = DesktopHost::new(host_cfg).map_err(|e| e.to_string())?;
 
     let gpu_cfg = GpuContextConfig {
+        #[cfg(windows)]
         backend: GraphicsBackendPreference::Dx12,
+        #[cfg(not(windows))]
+        backend: GraphicsBackendPreference::Vulkan,
         dx12_presentation,
         power_profile: GpuPowerProfile::LowPower,
         allow_software_fallback: true,
@@ -647,6 +712,23 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Starts the "mute when another app plays audio" monitor, exempting apps the user gave a
+/// `Keep Running` rule.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn start_other_audio_monitor() -> frame_audio::OtherAudioMonitor {
+    let settings =
+        frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+            .unwrap_or_default();
+    let exempt = settings
+        .app_rules
+        .into_iter()
+        .filter(|r| r.action == frame_scene::AppRuleAction::KeepRunning)
+        .map(|r| r.exe_name)
+        .collect();
+    frame_audio::OtherAudioMonitor::start_ignoring(exempt)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn build_pause_policy(
     settings: &frame_scene::AppSettings,
     fullscreen_scope: FullscreenPauseScope,
@@ -674,6 +756,7 @@ pub(crate) fn build_pause_policy(
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 fn resolve_video_input(raw_path: &str) -> Result<(PathBuf, Option<String>), String> {
     let path = Path::new(raw_path);
     if path.is_dir() {
@@ -730,11 +813,40 @@ fn resolve_video_input(raw_path: &str) -> Result<(PathBuf, Option<String>), Stri
     }
 }
 
+// Linux always uses the libmpv render API on EGL; only the decoder preference varies.
+#[cfg(target_os = "linux")]
+fn linux_video_backend_label(backend: MpvRenderBackend) -> &'static str {
+    match backend {
+        MpvRenderBackend::SoftwareFallback => "libmpv/EGL (hwdec=no)",
+        _ => "libmpv/EGL (hwdec=auto-safe)",
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let input = args
         .first()
         .filter(|a| !a.starts_with("--"))
         .ok_or_else(|| "missing <video-or-project-dir> argument for `run-video`".to_string())?;
+    let input_path = Path::new(input);
+    if frame_scene::is_stream_wallpaper_dir(input_path)
+        || input_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(frame_scene::STREAM_MANIFEST_FILE))
+    {
+        #[cfg(windows)]
+        {
+            return stream::cmd_run_stream(args);
+        }
+        #[cfg(not(windows))]
+        {
+            return Err(
+                "YouTube stream wallpapers (`run-stream`) are currently supported on Windows only."
+                    .to_string(),
+            );
+        }
+    }
     let flag_args = &args[1..];
 
     let (media_path, project_title) = resolve_video_input(input)?;
@@ -790,6 +902,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let saved_settings =
         frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
             .unwrap_or_default();
+    let display_ov = saved_settings.display_override_for_path(Path::new(input));
+    let css_filter = display_ov.to_css_filter();
     let pause_policy = if has_flag(flag_args, "--no-pause") || synthetic {
         PausePolicy::disabled()
     } else {
@@ -797,7 +911,9 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     };
     let watch_other_audio = !muted && !synthetic && saved_settings.mute_on_other_audio;
 
+    #[cfg(windows)]
     let force_builtin_media = has_flag(flag_args, "--builtin-media");
+    #[cfg(windows)]
     let mpv_lib = if force_builtin_media || frame_web::is_image_media_path(&media_path) {
         None
     } else {
@@ -805,6 +921,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     };
     let ready_event = parse_str_flag(flag_args, "--ready-event").map(str::to_string);
     let span_all = has_flag(flag_args, "--span");
+    #[cfg(windows)]
     let Some(mpv_lib) = mpv_lib else {
         return run_media_with_builtin_webview(
             &media_path,
@@ -813,6 +930,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             muted,
             volume,
             speed,
+            css_filter,
             composition_hint,
             pause_policy,
             watch_other_audio,
@@ -823,6 +941,9 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             max_seconds,
         );
     };
+    // Linux has no WebView2 media path: libmpv plays videos, GIFs and still images.
+    #[cfg(target_os = "linux")]
+    let mpv_lib = MpvLibrary::load(mpv_dll).map_err(|e| e.to_string())?;
     let stop = install_ctrlc_flag()?;
 
     let mut host = DesktopHost::new(DesktopHostConfig {
@@ -836,34 +957,61 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
 
+    let scaling_quality = if has_flag(flag_args, "--fast-scaling") {
+        VideoScalingQuality::Fast
+    } else if has_flag(flag_args, "--hq-scaling")
+        || saved_settings.quality_preset.eq_ignore_ascii_case("ultra")
+    {
+        VideoScalingQuality::High
+    } else {
+        VideoScalingQuality::Fast
+    };
+
     let player_cfg = VideoPlayerConfig {
         backend,
         scale_mode,
+        scaling_quality,
         muted,
         volume,
         speed,
+        brightness: ((display_ov.brightness - 1.0) * 100.0) as f64,
+        contrast: ((display_ov.contrast - 1.0) * 100.0) as f64,
+        saturation: ((display_ov.saturation - 1.0) * 100.0) as f64,
+        hue: (display_ov.hue / 1.8) as f64,
+        gamma: ((display_ov.gamma - 1.0) * 100.0) as f64,
         loop_file: true,
         d3d11_adapter,
+        ..VideoPlayerConfig::default()
     };
 
     let mut players: HashMap<String, VideoPlayer> = HashMap::new();
     for win in host.windows() {
-        let player = VideoPlayer::attach_to_hwnd(&mpv_lib, win.hwnd_isize(), player_cfg.clone())
-            .map_err(|e| e.to_string())?;
+        let player = VideoPlayer::attach_to_window(
+            &mpv_lib,
+            win,
+            win.monitor().bounds.width(),
+            win.monitor().bounds.height(),
+            player_cfg.clone(),
+        )
+        .map_err(|e| e.to_string())?;
         player.load_file(&media_path).map_err(|e| e.to_string())?;
         players.insert(win.monitor().device_name.clone(), player);
     }
 
     let (api_maj, api_min) = mpv_lib.api_version();
+    #[cfg(windows)]
+    let backend_label = format!("{backend:?}");
+    #[cfg(target_os = "linux")]
+    let backend_label = linux_video_backend_label(backend);
     println!(
-        "frame-rust Phase 2 video wallpaper running ({} monitor(s), title={:?}, media=`{}`, libmpv {}.{} from `{}`, backend={:?}, scale={:?}). Press Ctrl-C to stop.",
+        "frame-rust Phase 2 video wallpaper running ({} monitor(s), title={:?}, media=`{}`, libmpv {}.{} from `{}`, backend={}, scale={:?}). Press Ctrl-C to stop.",
         players.len(),
         project_title.as_deref().unwrap_or("<direct file>"),
         media_path.display(),
         api_maj,
         api_min,
         mpv_lib.loaded_path().display(),
-        backend,
+        backend_label,
         scale_mode,
     );
 
@@ -875,7 +1023,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     }
     frame_desktop_host::lower_process_priority_below_normal();
 
-    let mut other_audio_mon = watch_other_audio.then(OtherAudioMonitor::start);
+    let mut other_audio_mon = watch_other_audio.then(start_other_audio_monitor);
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
@@ -903,15 +1051,30 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             for removed in &events.topology_diff.removed {
                 players.remove(removed);
             }
+            for updated in &events.topology_diff.updated {
+                if let (Some(player), Some(win)) = (
+                    players.get(&updated.device_name),
+                    host.windows()
+                        .iter()
+                        .find(|w| w.monitor().device_name == updated.device_name),
+                ) {
+                    player.resize(win.monitor().bounds.width(), win.monitor().bounds.height());
+                }
+            }
             for added in &events.topology_diff.added {
                 if let Some(win) = host
                     .windows()
                     .iter()
                     .find(|w| w.monitor().device_name == added.device_name)
                 {
-                    let player =
-                        VideoPlayer::attach_to_hwnd(&mpv_lib, win.hwnd_isize(), player_cfg.clone())
-                            .map_err(|e| e.to_string())?;
+                    let player = VideoPlayer::attach_to_window(
+                        &mpv_lib,
+                        win,
+                        win.monitor().bounds.width(),
+                        win.monitor().bounds.height(),
+                        player_cfg.clone(),
+                    )
+                    .map_err(|e| e.to_string())?;
                     player.load_file(&media_path).map_err(|e| e.to_string())?;
                     players.insert(added.device_name.clone(), player);
                 }
@@ -975,6 +1138,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(windows)]
 fn run_media_with_builtin_webview(
     media_path: &Path,
     project_title: Option<&str>,
@@ -982,6 +1146,7 @@ fn run_media_with_builtin_webview(
     muted: bool,
     volume: f64,
     speed: f64,
+    css_filter: Option<String>,
     composition_hint: SurfaceCompositionHint,
     pause_policy: PausePolicy,
     watch_other_audio: bool,
@@ -1021,6 +1186,7 @@ fn run_media_with_builtin_webview(
             muted: muted || synthetic,
             volume: vol_norm,
             speed,
+            css_filter: css_filter.clone(),
         };
         let view =
             frame_web::MediaWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;
@@ -1043,7 +1209,7 @@ fn run_media_with_builtin_webview(
     frame_desktop_host::lower_process_priority_below_normal();
 
     let mut other_audio_mon = (watch_other_audio && !frame_web::is_image_media_path(media_path))
-        .then(OtherAudioMonitor::start);
+        .then(start_other_audio_monitor);
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
@@ -1081,6 +1247,7 @@ fn run_media_with_builtin_webview(
                         muted: muted || synthetic,
                         volume: vol_norm,
                         speed,
+                        css_filter: css_filter.clone(),
                     };
                     if let Ok(view) = frame_web::MediaWallpaperView::build_for_window(win, cfg) {
                         views.insert(dev.clone(), view);
@@ -1123,6 +1290,7 @@ fn run_media_with_builtin_webview(
     Ok(())
 }
 
+#[cfg(windows)]
 fn cmd_bench_video(args: &[String]) -> Result<(), String> {
     let input = args
         .first()
@@ -1232,6 +1400,7 @@ fn cmd_bench_video(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn cmd_probe_audio(args: &[String]) -> Result<(), String> {
     let seconds = parse_u64_flag(args, "--seconds", 2).clamp(1, 30);
     let mut cap = frame_audio::WasapiLoopbackCapture::start();
@@ -1261,6 +1430,7 @@ fn cmd_probe_audio(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn print_help() {
     eprintln!(
         "Usage: frame-tools <command> [options]\n\n\
@@ -1325,9 +1495,207 @@ fn print_help() {
     );
 }
 
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn print_help() {
+    eprintln!(
+        "Usage: frame-tools <command> [options] (experimental Linux support)
+        Headless commands:
+          render-scene <in> --out <png> [--size WxH] [--time SEC] [--we-assets <path>]
+          render-live2d <model3-or-dir> --out <png> [--width N] [--height N] [--time SEC]
+          pkg-extract <pkg> <out-dir>
+          tex-to-png <in> <out-dir>
+          scene-dump <in>
+          shader-audit [we-assets]
+          compare <ref> <cand> [--diff-out <png>]
+          list-library [--extra-dir <path>] [--type <kind>] [--we-assets <path>]
+          show-config [--config <path>]
+        Unsupported commands:
+          probe-desktop, test-gdi-embed, bench-wgpu-24h2, run-color, run-video,
+          bench-video, run-scene, run-live2d, run-web, test-web-shim, probe-audio,
+          run-app, run-wallpaper"
+    );
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn cmd_video_thumb(args: &[String]) -> Result<(), String> {
+    let input = args
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| "usage: frame-tools video-thumb <video-path> <output-jpg>".to_string())?;
+    let output = args.get(1).map(PathBuf::from).ok_or_else(|| {
+        "usage: frame-tools video-thumb <video-path> <output-jpg> [--max-width N]".to_string()
+    })?;
+    let max_width = parse_u64_flag(&args[2..], "--max-width", 480) as u32;
+    let is_png = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if !input.is_file() {
+        return Err(format!("video input not found: {}", input.display()));
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = TempDirGuard(
+        std::env::temp_dir().join(format!("frame_vthumb_{}_{nanos}", std::process::id())),
+    );
+    std::fs::create_dir_all(&tmp_dir.0).map_err(|e| format!("failed to create temp dir: {e}"))?;
+
+    let lib = MpvLibrary::load(None).map_err(|e| format!("failed to load libmpv: {e}"))?;
+    let handle = lib
+        .create_handle()
+        .map_err(|e| format!("failed to create mpv handle: {e}"))?;
+
+    for (opt, val) in [
+        ("config", "no"),
+        ("terminal", "no"),
+        ("msg-level", "all=no"),
+        ("audio", "no"),
+        ("sub", "no"),
+        ("ytdl", "no"),
+        ("osc", "no"),
+        ("osd-level", "0"),
+        ("input-default-bindings", "no"),
+        ("input-vo-keyboard", "no"),
+        ("hwdec", "no"),
+        ("vo", "image"),
+        ("vo-image-format", if is_png { "png" } else { "jpg" }),
+        (
+            "vo-image-jpeg-quality",
+            if max_width == 0 || max_width >= 1080 {
+                "95"
+            } else {
+                "84"
+            },
+        ),
+        ("frames", "1"),
+        ("start", "0"),
+    ] {
+        handle
+            .set_option_string(opt, val)
+            .map_err(|e| format!("mpv option {opt}={val} failed: {e}"))?;
+    }
+    let outdir_str = tmp_dir.0.to_string_lossy().into_owned();
+    handle
+        .set_option_string("vo-image-outdir", &outdir_str)
+        .map_err(|e| format!("mpv option vo-image-outdir failed: {e}"))?;
+    // Best-effort downscale inside FFmpeg swscale so library covers write a compact JPEG,
+    // while `--max-width 0` preserves native full resolution for static desktop/lockscreen stills.
+    if max_width > 0 {
+        let vf = format!("scale={max_width}:-2");
+        let _ = handle.set_option_string("vf", &vf);
+    }
+
+    handle
+        .initialize()
+        .map_err(|e| format!("mpv_initialize failed: {e}"))?;
+    let input_str = input.to_string_lossy().into_owned();
+    handle
+        .command(&["loadfile", &input_str, "replace"])
+        .map_err(|e| format!("mpv loadfile failed: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut finished = false;
+    while Instant::now() < deadline {
+        for ev in handle.drain_events_detailed() {
+            match ev {
+                frame_video::MpvEventKind::EndFile { .. } | frame_video::MpvEventKind::Shutdown => {
+                    finished = true;
+                }
+                _ => {}
+            }
+        }
+        if finished {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(handle);
+
+    let generated = std::fs::read_dir(&tmp_dir.0)
+        .map_err(|e| format!("failed to read temp dir: {e}"))?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("jpg")
+                    || e.eq_ignore_ascii_case("jpeg")
+                    || e.eq_ignore_ascii_case("png")
+            })
+        })
+        .ok_or_else(|| "libmpv produced no cover image frame".to_string())?;
+
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let bytes = std::fs::read(&generated)
+        .map_err(|e| format!("failed to read generated cover frame: {e}"))?;
+    if !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Err("generated cover frame is not a valid JPEG".to_string());
+    }
+    std::fs::write(&output, &bytes)
+        .map_err(|e| format!("failed to write output thumbnail {}: {e}", output.display()))?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn print_help() {
+    eprintln!(
+        "Usage: frame-tools <command> [options] (experimental Linux support)
+        Headless commands:
+          render-scene <in> --out <png> [--size WxH] [--time SEC] [--we-assets <path>]
+          render-live2d <model3-or-dir> --out <png> [--width N] [--height N] [--time SEC]
+          pkg-extract <pkg> <out-dir>
+          tex-to-png <in> <out-dir>
+          scene-dump <in>
+          shader-audit [we-assets]
+          compare <ref> <cand> [--diff-out <png>]
+          list-library [--extra-dir <path>] [--type <kind>] [--we-assets <path>]
+          show-config [--config <path>]
+        Desktop commands (Wayland, see docs/linux.md):
+          run-color [--fps N] [--seconds N] [--monitor NAME] [--no-pause]
+          run-scene <scene-dir-or-pkg> [--fps N] [--seconds N] [--monitor NAME] [--we-assets <path>] [--no-pause] [--high-perf] [--mute] [--volume 0..100]
+          run-live2d <model3-or-dir> [--fps N] [--seconds N] [--monitor NAME] [--high-perf] [--no-pause] [--no-tray]
+          run-video <video-gif-image-or-project-dir> [--seconds N] [--monitor NAME] [--backend software] [--mute]
+        Unsupported commands:
+          probe-desktop, test-gdi-embed, bench-wgpu-24h2, bench-video, run-web,
+          test-web-shim, probe-audio, run-app, run-wallpaper"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_video_diagnostics_describe_egl_and_decoder_preference() {
+        for backend in [
+            MpvRenderBackend::GpuNextD3d11ZeroCopy,
+            MpvRenderBackend::GpuNextD3d11Copy,
+            MpvRenderBackend::GpuD3d11,
+        ] {
+            assert_eq!(
+                linux_video_backend_label(backend),
+                "libmpv/EGL (hwdec=auto-safe)"
+            );
+        }
+        assert_eq!(
+            linux_video_backend_label(MpvRenderBackend::SoftwareFallback),
+            "libmpv/EGL (hwdec=no)"
+        );
+    }
 
     #[test]
     fn cli_flag_parsing_works() {

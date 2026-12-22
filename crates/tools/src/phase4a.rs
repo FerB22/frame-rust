@@ -61,6 +61,12 @@ pub fn cmd_tex_to_png(args: &[String]) -> Result<(), String> {
         let archive = PkgArchive::open(input).map_err(|e| e.to_string())?;
         for entry in archive.entries() {
             if entry.normalized_path.to_ascii_lowercase().ends_with(".tex") {
+                #[cfg(target_os = "linux")]
+                let rel_png = entry
+                    .safe_relative_path()
+                    .map_err(|e| e.to_string())?
+                    .with_extension("png");
+                #[cfg(not(target_os = "linux"))]
                 let rel_png = PathBuf::from(&entry.normalized_path).with_extension("png");
                 let dst = out_dir.join(rel_png);
                 convert_single_tex_bytes(
@@ -474,9 +480,16 @@ fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Resu
 /// Scans all `.vert` and `.frag` shaders under `<we-assets-dir>/shaders` and `<we-assets-dir>/effects`,
 /// translating each through our clean-room WE -> GLSL 450 -> `naga` -> WGSL pipeline.
 pub fn cmd_shader_audit(args: &[String]) -> Result<(), String> {
+    #[cfg(not(target_os = "linux"))]
     let assets_dir = args.first().map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\assets")
     });
+    #[cfg(target_os = "linux")]
+    let assets_dir = args
+        .first()
+        .map(PathBuf::from)
+        .or_else(|| frame_scene::resolve_we_assets_dir(None))
+        .ok_or_else(|| "WE assets directory not found (pass path explicitly)".to_string())?;
     if !assets_dir.is_dir() {
         return Err(format!(
             "WE assets directory not found: `{}` (pass path explicitly)",

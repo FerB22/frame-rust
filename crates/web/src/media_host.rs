@@ -22,6 +22,18 @@ use crate::error::{Result, WebError};
 /// Custom protocol scheme for the built-in zero-DLL media player (`https://framemedia.localhost/`).
 pub const MEDIA_PROTOCOL_SCHEME: &str = "framemedia";
 
+/// Compact Chromium flags passed to WebView2 for built-in video/image/GIF wallpapers.
+/// Kept well below ~520 chars so WebView2 Runtime 159+ never fails with `HRESULT(0x80070490)`,
+/// and kept identical across all media wallpapers to avoid `0x8007139F` environment mismatches.
+const MEDIA_WEBVIEW_BROWSER_ARGS: &str = concat!(
+    "--autoplay-policy=no-user-gesture-required ",
+    "--disable-features=msWebOOUI,msPdfOOUI,Translate,MediaRouter,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess,msEdgeSidebarV2 ",
+    "--disable-component-update --disable-sync --disable-extensions ",
+    "--renderer-process-limit=1 --num-raster-threads=2 ",
+    "--js-flags=--max-old-space-size=64,--optimize-for-size --disk-cache-size=8388608 ",
+    "--disable-background-timer-throttling --disable-renderer-backgrounding"
+);
+
 const MAX_STREAM_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Configuration for [`MediaWallpaperView`].
@@ -41,6 +53,8 @@ pub struct MediaWallpaperConfig {
     pub volume: f64,
     /// Video playback rate multiplier (`0.1..=4.0`).
     pub speed: f64,
+    /// Optional CSS `filter` string for per-wallpaper color/tone adjustments (#11).
+    pub css_filter: Option<String>,
 }
 
 /// Hosted WebView2 view playing a local video or image wallpaper with zero external DLLs.
@@ -98,7 +112,15 @@ fn media_webview_data_dir() -> PathBuf {
     base.join("frame-rust").join("webview-media")
 }
 
-fn build_media_player_html(is_image: bool, cfg: &MediaWallpaperConfig) -> String {
+/// Returns `true` if `path` has a `.gif` extension.
+#[must_use]
+pub fn is_gif_media_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+}
+
+fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperConfig) -> String {
     let fit = match cfg.object_fit.as_str() {
         "contain" | "fill" | "none" => cfg.object_fit.as_str(),
         _ => "cover",
@@ -115,8 +137,40 @@ fn build_media_player_html(is_image: bool, cfg: &MediaWallpaperConfig) -> String
     } else {
         "false"
     };
+    let filter_css = cfg
+        .css_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|f| format!(" filter: {f};"))
+        .unwrap_or_default();
 
     if is_image {
+        // Upscaled low-resolution GIFs (especially pixel-art animations) become blurry under
+        // Chromium's default bilinear scaling; switch to crisp nearest-neighbor (`pixelated`)
+        // whenever a GIF is smaller than the physical viewport, while keeping smooth downscaling
+        // when the GIF is larger than the screen.
+        let gif_script = if is_gif {
+            r#"
+  <script>
+    (function () {
+      const m = document.getElementById("m");
+      function updateRendering() {
+        if (!m || !m.naturalWidth || !m.naturalHeight) return;
+        const dpr = window.devicePixelRatio || 1;
+        const physW = window.innerWidth * dpr;
+        const physH = window.innerHeight * dpr;
+        const upscaled = m.naturalWidth < physW || m.naturalHeight < physH;
+        m.style.imageRendering = upscaled ? "pixelated" : "auto";
+      }
+      if (m.complete) updateRendering();
+      m.addEventListener("load", updateRendering);
+      window.addEventListener("resize", updateRendering);
+    })();
+  </script>"#
+        } else {
+            ""
+        };
         format!(
             r#"<!DOCTYPE html>
 <html>
@@ -124,11 +178,11 @@ fn build_media_player_html(is_image: bool, cfg: &MediaWallpaperConfig) -> String
 <meta charset="utf-8" />
 <style>
   html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }}
-  #m {{ width: 100%; height: 100%; object-fit: {fit}; display: block; user-select: none; -webkit-user-drag: none; }}
+  #m {{ width: 100%; height: 100%; object-fit: {fit}; display: block; user-select: none; -webkit-user-drag: none;{filter_css} }}
 </style>
 </head>
 <body>
-  <img id="m" src="https://{MEDIA_PROTOCOL_SCHEME}.localhost/media" alt="" />
+  <img id="m" src="https://{MEDIA_PROTOCOL_SCHEME}.localhost/media" alt="" />{gif_script}
 </body>
 </html>"#
         )
@@ -140,7 +194,7 @@ fn build_media_player_html(is_image: bool, cfg: &MediaWallpaperConfig) -> String
 <meta charset="utf-8" />
 <style>
   html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }}
-  #v {{ width: 100%; height: 100%; object-fit: {fit}; display: block; background: #000; }}
+  #v {{ width: 100%; height: 100%; object-fit: {fit}; display: block; background: #000;{filter_css} }}
 </style>
 </head>
 <body>
@@ -332,7 +386,8 @@ impl MediaWallpaperView {
             return Err(WebError::EntryNotFound(config.media_path));
         }
         let is_image = is_image_media_path(&config.media_path);
-        let html = build_media_player_html(is_image, &config);
+        let is_gif = is_gif_media_path(&config.media_path);
+        let html = build_media_player_html(is_image, is_gif, &config);
         let media_path = config.media_path.clone();
 
         let bounds = Rect {
@@ -344,35 +399,6 @@ impl MediaWallpaperView {
         let _ = fs::create_dir_all(&data_dir);
         let mut web_context = WebContext::new(Some(data_dir));
 
-        // Keep `args` identical across all media wallpapers (mute is controlled via the `<video>`
-        // element in HTML/JS) to avoid WebView2 `0x8007139F` environment mismatch errors.
-        const MEDIA_ARGS: &str = "\
-            --autoplay-policy=no-user-gesture-required \
-            --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess,LensOverlay,msEdgeSidebarV2,msEdgeMiniMenu,msEdgeWorkspaces,msEdgeShopping \
-            --no-first-run \
-            --no-default-browser-check \
-            --disable-domain-reliability \
-            --disable-client-side-phishing-detection \
-            --disable-breakpad \
-            --disable-background-networking \
-            --disable-component-update \
-            --disable-sync \
-            --disable-default-apps \
-            --disable-extensions \
-            --disable-speech-api \
-            --renderer-process-limit=1 \
-            --num-raster-threads=1 \
-            --disable-checker-imaging \
-            --default-tile-width=256 \
-            --default-tile-height=256 \
-            --max-tiles-for-interest-area=16 \
-            --js-flags=--max-old-space-size=64,--optimize-for-size \
-            --force-gpu-mem-available-mb=64 \
-            --disk-cache-size=8388608 \
-            --disable-background-timer-throttling \
-            --disable-renderer-backgrounding \
-            --disable-backgrounding-occluded-windows";
-
         let webview = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_bounds(bounds)
             .with_background_color((0, 0, 0, 255))
@@ -380,7 +406,7 @@ impl MediaWallpaperView {
             .with_default_context_menus(false)
             .with_browser_accelerator_keys(false)
             .with_https_scheme(true)
-            .with_additional_browser_args(MEDIA_ARGS)
+            .with_additional_browser_args(MEDIA_WEBVIEW_BROWSER_ARGS)
             .with_custom_protocol(MEDIA_PROTOCOL_SCHEME.to_string(), move |_id, req| {
                 serve_media_request(&media_path, &html, &req)
             })
@@ -478,5 +504,34 @@ mod tests {
         );
 
         let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn media_webview_args_stay_under_webview2_length_limit() {
+        assert!(
+            MEDIA_WEBVIEW_BROWSER_ARGS.len() < 520,
+            "MEDIA_WEBVIEW_BROWSER_ARGS length {} risks WebView2 0x80070490",
+            MEDIA_WEBVIEW_BROWSER_ARGS.len()
+        );
+    }
+
+    #[test]
+    fn gif_media_html_uses_pixelated_upscaling_guard() {
+        let cfg = MediaWallpaperConfig {
+            media_path: PathBuf::from("pixel_art.gif"),
+            width: 1920,
+            height: 1080,
+            object_fit: "cover".to_string(),
+            muted: true,
+            volume: 0.0,
+            speed: 1.0,
+            css_filter: None,
+        };
+        let gif_html = build_media_player_html(true, true, &cfg);
+        assert!(gif_html.contains("imageRendering"));
+        assert!(gif_html.contains("pixelated"));
+
+        let png_html = build_media_player_html(true, false, &cfg);
+        assert!(!png_html.contains("pixelated"));
     }
 }

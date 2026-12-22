@@ -7,20 +7,28 @@
 //!   the native Windows system tray menu.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(windows)]
 use std::sync::atomic::Ordering;
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use frame_desktop_host::{
     AppWallpaperConfig, DesktopHost, DesktopHostConfig, EmbeddedAppWallpaper, FullscreenPauseScope,
     PausePolicy, SurfaceCompositionHint, SystemTrayIcon, TrayCommand,
     enable_per_monitor_dpi_awareness,
 };
-use frame_scene::{AppSettings, WallpaperProject, WallpaperType, scan_wallpaper_library};
+use frame_scene::{AppSettings, scan_wallpaper_library};
+#[cfg(windows)]
+use frame_scene::{WallpaperProject, WallpaperType};
 
+use crate::parse_str_flag;
+#[cfg(windows)]
 use crate::{
-    cmd_run_video, has_flag, install_ctrlc_flag, live2d, parse_opt_u64_flag, parse_str_flag,
-    phase3, phase4b,
+    cmd_run_video, has_flag, install_ctrlc_flag, live2d, parse_opt_u64_flag, phase3, phase4b,
 };
 
 /// `frame-tools list-library [--extra-dir <path>] [--type scene|video|web|application]`
@@ -112,6 +120,7 @@ pub(crate) fn cmd_show_config(args: &[String]) -> Result<(), String> {
 }
 
 /// `frame-tools run-app <app-dir-or-exe> [--seconds N] [--synthetic] [--no-pause] [--no-tray]`
+#[cfg(windows)]
 pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
     let input = args
         .first()
@@ -284,6 +293,7 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
 }
 
 /// `frame-tools run-wallpaper [id-or-title-or-path] [--fps N] [--volume 0..100] [--mute] [--save] [--no-tray] [--seconds N]`
+#[cfg(windows)]
 pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
     let config_path = parse_str_flag(args, "--config")
         .map(PathBuf::from)
@@ -354,7 +364,7 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
         && default_mon != "default"
     {
         fwd.push("--monitor".into());
-        fwd.push(default_mon);
+        fwd.push(default_mon.clone());
     }
     match wp_type {
         WallpaperType::Scene => {
@@ -386,6 +396,14 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
                 fwd.push("--preset-dir".into());
                 fwd.push(pdir.to_string_lossy().into_owned());
             }
+            if let Some(pres) = parse_str_flag(flag_args, "--presentation") {
+                fwd.push("--presentation".into());
+                fwd.push(pres.to_string());
+            }
+            if let Some(be) = parse_str_flag(flag_args, "--backend") {
+                fwd.push("--backend".into());
+                fwd.push(be.to_string());
+            }
             forward_common_flags(flag_args, &mut fwd);
             phase4b::cmd_run_scene(&fwd)
         }
@@ -400,7 +418,11 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
                 fwd.push("--unmute".into());
             }
             forward_common_flags(flag_args, &mut fwd);
-            cmd_run_video(&fwd)
+            if frame_scene::is_stream_wallpaper_dir(&resolved_path) {
+                crate::stream::cmd_run_stream(&fwd)
+            } else {
+                cmd_run_video(&fwd)
+            }
         }
         WallpaperType::Web => {
             fwd.push("--fps".into());
@@ -427,8 +449,122 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
             if high_perf {
                 fwd.push("--high-perf".into());
             }
+            if let Some(pres) = parse_str_flag(flag_args, "--presentation") {
+                fwd.push("--presentation".into());
+                fwd.push(pres.to_string());
+            }
+            if let Some(be) = parse_str_flag(flag_args, "--backend") {
+                fwd.push("--backend".into());
+                fwd.push(be.to_string());
+            }
             forward_common_flags(flag_args, &mut fwd);
             live2d::cmd_run_live2d(&fwd)
+        }
+        WallpaperType::Music => {
+            let mut music_args = Vec::new();
+            music_args.push("--fps".into());
+            music_args.push(fps.to_string());
+            if explicit_mon.is_none()
+                && !has_flag(flag_args, "--span")
+                && settings.display_mode != "span"
+                && default_mon != "default"
+            {
+                music_args.push("--monitor".into());
+                music_args.push(default_mon);
+            }
+            if high_perf {
+                music_args.push("--high-perf".into());
+            }
+            music_args.push("--source".into());
+            music_args.push(
+                parse_str_flag(flag_args, "--source")
+                    .unwrap_or(&settings.music.source_filter)
+                    .to_string(),
+            );
+            let viz_on = if has_flag(flag_args, "--no-visualizer") {
+                false
+            } else if has_flag(flag_args, "--visualizer") {
+                true
+            } else {
+                settings.music.visualizer_enabled
+            };
+            music_args.push(if viz_on {
+                "--visualizer".into()
+            } else {
+                "--no-visualizer".into()
+            });
+            music_args.push("--viz-style".into());
+            music_args.push(
+                parse_str_flag(flag_args, "--viz-style")
+                    .unwrap_or(&settings.music.visualizer_style)
+                    .to_string(),
+            );
+            music_args.push("--backdrop".into());
+            music_args.push(
+                parse_str_flag(flag_args, "--backdrop")
+                    .unwrap_or(&settings.music.backdrop_style)
+                    .to_string(),
+            );
+            let art_on = if has_flag(flag_args, "--no-art") {
+                false
+            } else if has_flag(flag_args, "--art") {
+                true
+            } else {
+                settings.music.show_album_art
+            };
+            if !art_on {
+                music_args.push("--no-art".into());
+            }
+            let info_on = if has_flag(flag_args, "--no-info") {
+                false
+            } else if has_flag(flag_args, "--info") {
+                true
+            } else {
+                settings.music.show_track_info
+            };
+            if !info_on {
+                music_args.push("--no-info".into());
+            }
+            let prog_on = if has_flag(flag_args, "--no-progress") {
+                false
+            } else if has_flag(flag_args, "--progress") {
+                true
+            } else {
+                settings.music.show_progress
+            };
+            if !prog_on {
+                music_args.push("--no-progress".into());
+            }
+            let excl_browsers = if has_flag(flag_args, "--exclude-browsers") {
+                true
+            } else if has_flag(flag_args, "--include-browsers") {
+                false
+            } else {
+                settings.music.exclude_browsers
+            };
+            if excl_browsers {
+                music_args.push("--exclude-browsers".into());
+            }
+            let ctrl_on = if has_flag(flag_args, "--no-controls") {
+                false
+            } else if has_flag(flag_args, "--controls") {
+                true
+            } else {
+                settings.music.show_controls
+            };
+            if !ctrl_on {
+                music_args.push("--no-controls".into());
+            }
+            if let Some(pres) = parse_str_flag(flag_args, "--presentation") {
+                music_args.push("--presentation".into());
+                music_args.push(pres.to_string());
+            }
+            if let Some(be) = parse_str_flag(flag_args, "--backend") {
+                music_args.push("--backend".into());
+                music_args.push(be.to_string());
+            }
+            forward_common_flags(flag_args, &mut music_args);
+            crate::music::cmd_run_music(&music_args)
         }
         other => Err(format!(
             "unsupported wallpaper type `{other:?}` for `{}`",
@@ -437,6 +573,7 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
 fn forward_common_flags(src: &[String], dst: &mut Vec<String>) {
     if let Some(secs) = parse_opt_u64_flag(src, "--seconds") {
         dst.push("--seconds".into());
@@ -463,6 +600,7 @@ fn forward_common_flags(src: &[String], dst: &mut Vec<String>) {
     }
 }
 
+#[cfg(windows)]
 fn resolve_wallpaper_query(query: &str, settings: &AppSettings) -> Result<PathBuf, String> {
     let direct = PathBuf::from(query);
     if direct.exists() {
@@ -482,6 +620,7 @@ fn resolve_wallpaper_query(query: &str, settings: &AppSettings) -> Result<PathBu
     ))
 }
 
+#[cfg(windows)]
 fn resolve_preset_and_type(
     path: &Path,
     settings: &AppSettings,
@@ -537,7 +676,11 @@ fn resolve_preset_and_type(
     ))
 }
 
+#[cfg(windows)]
 fn detect_wallpaper_type(path: &Path) -> Result<WallpaperType, String> {
+    if frame_scene::is_music_wallpaper_dir(path) {
+        return Ok(WallpaperType::Music);
+    }
     if path.is_dir() {
         if let Some(proj) = WallpaperProject::load_or_infer_from_dir(path) {
             let ty = proj.wallpaper_type();
@@ -575,6 +718,7 @@ fn detect_wallpaper_type(path: &Path) -> Result<WallpaperType, String> {
     }
 }
 
+#[cfg(windows)]
 fn resolve_app_input(input: &Path) -> Result<(PathBuf, PathBuf, String), String> {
     if input.is_dir() {
         let proj = WallpaperProject::load_from_dir(input).map_err(|e| e.to_string())?;
@@ -618,5 +762,24 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_direct_music_json_file_as_music_not_scene() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("frame_rust_phase5_music_{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join(frame_scene::MUSIC_MANIFEST_FILE);
+        std::fs::write(&manifest, "{}").unwrap();
+        assert_eq!(detect_wallpaper_type(&manifest), Ok(WallpaperType::Music));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

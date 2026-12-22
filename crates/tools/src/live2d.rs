@@ -1,22 +1,33 @@
 //! Native Live2D Cubism wallpaper CLI runners (`run-live2d` and `render-live2d`).
 
+#[cfg(any(windows, target_os = "linux"))]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+#[cfg(any(windows, target_os = "linux"))]
+use std::time::Duration;
+use std::time::Instant;
 
+#[cfg(any(windows, target_os = "linux"))]
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
     SystemTrayIcon, TrayCommand, enable_per_monitor_dpi_awareness, trim_process_working_set,
 };
 use frame_render::{
-    Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile, GraphicsBackendPreference,
-    Live2DRenderer, RenderError, SceneAlignment, SceneMonitorSurface, SurfaceAcquireFailure,
+    Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile, Live2DRenderer,
     parse_live2d_bg_color,
+};
+#[cfg(any(windows, target_os = "linux"))]
+use frame_render::{
+    GraphicsBackendPreference, RenderError, SceneAlignment, SceneMonitorSurface,
+    SurfaceAcquireFailure,
 };
 use frame_scene::{AppSettings, WallpaperProject};
 
-use crate::{has_flag, install_ctrlc_flag, parse_opt_u64_flag, parse_str_flag, parse_u64_flag};
+#[cfg(any(windows, target_os = "linux"))]
+use crate::{has_flag, install_ctrlc_flag, parse_opt_u64_flag};
+use crate::{parse_str_flag, parse_u64_flag};
 
 /// Resolves a `.model3.json` file path from either a direct file path or a wallpaper directory.
 fn resolve_model3_path(input: &Path) -> Result<(PathBuf, Option<WallpaperProject>), String> {
@@ -135,7 +146,10 @@ pub(crate) fn cmd_render_live2d(args: &[String]) -> Result<(), String> {
     let bg_image = resolve_bg_image(&input, project.as_ref(), &settings);
 
     let gpu_cfg = GpuContextConfig {
+        #[cfg(windows)]
         backend: GraphicsBackendPreference::Dx12,
+        #[cfg(not(windows))]
+        backend: GpuContextConfig::default().backend,
         power_profile: GpuPowerProfile::LowPower,
         dx12_presentation: Dx12PresentationMode::HwndSwapchain,
         allow_software_fallback: true,
@@ -166,6 +180,13 @@ pub(crate) fn cmd_render_live2d(args: &[String]) -> Result<(), String> {
     let r = renderer.report();
     println!("=== frame-rust Offscreen Live2D Render ===");
     println!("Model      : {}", r.model_path.display());
+    #[cfg(target_os = "linux")]
+    println!(
+        "GPU        : {} ({:?}, {:?})",
+        gpu.summary().name,
+        gpu.summary().backend,
+        gpu.summary().device_type
+    );
     println!("Output     : {} ({width}x{height})", out_path.display());
     println!(
         "Model Info : drawables={}, textures={}, idle_motions={}, tap_motions={}, physics={}, hit_areas={}",
@@ -180,6 +201,7 @@ pub(crate) fn cmd_render_live2d(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 struct Live2DRenderBundle {
     // Drop surfaces & renderer before gpu!
     surfaces: HashMap<String, SceneMonitorSurface>,
@@ -187,6 +209,7 @@ struct Live2DRenderBundle {
     gpu: GpuContext,
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 impl Live2DRenderBundle {
     fn build(
         host: &DesktopHost,
@@ -282,6 +305,7 @@ impl Live2DRenderBundle {
 }
 
 /// `frame-tools run-live2d <model3-or-dir> [--fps 30] [--seconds N] [--high-perf] [--no-pause] [--no-tray]`
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
     let input = args
         .first()
@@ -324,8 +348,21 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         crate::build_pause_policy(&saved_settings, FullscreenPauseScope::PerMonitor)
     };
 
+    let presentation_flag = parse_str_flag(args, "--presentation");
+    let backend_flag = parse_str_flag(args, "--backend");
+    let backend = crate::phase4b::resolve_graphics_backend(backend_flag)?;
+    let explicit_hwnd_or_vulkan = matches!(
+        presentation_flag.map(str::to_ascii_lowercase).as_deref(),
+        Some("hwnd")
+    ) || backend == GraphicsBackendPreference::Vulkan;
+    let composition_hint = if explicit_hwnd_or_vulkan {
+        SurfaceCompositionHint::LayeredChild
+    } else {
+        SurfaceCompositionHint::DirectCompositionChild
+    };
+
     let mut host = DesktopHost::new(DesktopHostConfig {
-        composition_hint: SurfaceCompositionHint::DirectCompositionChild,
+        composition_hint,
         pause_policy,
         enable_raw_mouse_input: true,
         synthetic_host: synthetic,
@@ -334,15 +371,17 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         start_hidden: true,
     })
     .map_err(|e| e.to_string())?;
+    let dx12_presentation =
+        crate::phase4b::resolve_dx12_presentation(presentation_flag, host.embed_target().mode)?;
 
     let gpu_cfg = GpuContextConfig {
-        backend: GraphicsBackendPreference::Dx12,
+        backend,
         power_profile: if high_perf {
             GpuPowerProfile::HighPerformance
         } else {
             GpuPowerProfile::LowPower
         },
-        dx12_presentation: Dx12PresentationMode::DirectCompositionVisual,
+        dx12_presentation,
         allow_software_fallback: false,
     };
 
@@ -370,10 +409,15 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
     println!("Model        : {}", rep.model_path.display());
     println!("DPI          : {dpi_status:?}");
     println!("Host Mode    : {:?}", host.embed_target().mode);
+    #[cfg(windows)]
+    let presentation = format!("{:?}", bundle.gpu.summary().dx12_presentation);
+    #[cfg(target_os = "linux")]
+    let presentation = "Wayland";
     println!(
-        "GPU          : {} ({:?}, format={:?})",
+        "GPU          : {} ({:?}, present={}, format={:?})",
         bundle.gpu.summary().name,
         bundle.gpu.summary().backend,
+        presentation,
         bundle
             .surfaces
             .values()

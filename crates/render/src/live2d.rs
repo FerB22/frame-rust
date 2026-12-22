@@ -21,8 +21,7 @@ use mocari::json::{Motion3, Pose3};
 use mocari::moc3::{Moc3DrawableBlendMode, Moc3DrawableMesh};
 use mocari::motion::{MotionPlayer, MotionPriority, load_motion};
 use mocari::render::common::{
-    ClippingPlan, DrawableInfo, DrawableVertex, draw_order_indices, encode_indices,
-    encode_vertices_from_drawable,
+    DrawableInfo, DrawableVertex, draw_order_indices, encode_indices, encode_vertices_from_drawable,
 };
 use wgpu::util::DeviceExt;
 
@@ -30,10 +29,13 @@ use crate::context::GpuContext;
 use crate::error::{RenderError, Result};
 use crate::scene_renderer::SceneAlignment;
 
-/// Resolution of the shared 4-channel RGBA clipping mask atlas.
-const MASK_ATLAS_SIZE: u32 = 1024;
-/// Maximum number of clipping contexts supported in a single RGBA mask atlas (mocari limit).
-const MAX_CLIPPING_CONTEXTS: usize = 36;
+/// Default resolution of the shared 4-channel RGBA clipping mask atlas (`<= 36` contexts).
+const INITIAL_MASK_ATLAS_SIZE: u32 = 1024;
+/// High-capacity mask atlas resolution automatically activated when a model exceeds 36 contexts
+/// (e.g. 64 masks = 512x512 px per mask, 144 masks = 341x341 px per mask, 256 masks = 256x256 px).
+const LARGE_MASK_ATLAS_SIZE: u32 = 2048;
+/// Initial uniform buffer capacity for clipping contexts (grows dynamically on demand with no hard 36 cap).
+const INITIAL_CLIP_CAPACITY: usize = 36;
 /// Byte alignment for dynamic uniform buffer offsets (safe across all D3D12/Vulkan GPUs).
 const UNIFORM_ALIGN: usize = 256;
 
@@ -95,7 +97,9 @@ struct TransformUniform {
 struct ClipUniform {
     clip_matrix: mat4x4<f32>,
     channel_flag: vec4<f32>,
-    inverted: vec4<f32>, // x > 0.5 => inverted mask
+    inverted: vec4<f32>,  // x > 0.5 => inverted mask
+    uv_bounds: vec4<f32>, // u_min, v_min, u_max, v_max of this context's tile in mask atlas UV
+    uv_clamp: vec4<f32>,  // half-texel-inset bounds for bleed-free bilinear sampling
 };
 
 struct VertexIn {
@@ -157,24 +161,29 @@ fn vs_masked(v: VertexIn) -> VertexOut {
 
 @fragment
 fn fs_unmasked(in: VertexOut) -> @location(0) vec4<f32> {
+    // Textures are uploaded premultiplied-by-alpha so hardware bilinear filtering across
+    // transparent edges never introduces dark fringing halos on light or dark backdrops.
     let tex = textureSample(t_color, s_linear, in.uv);
     let rgb_mul = tex.rgb * in.multiply_color;
-    let rgb = rgb_mul + in.screen_color - rgb_mul * in.screen_color;
-    let alpha = tex.a * in.opacity;
-    return vec4<f32>(rgb * alpha, alpha);
+    let rgb = rgb_mul + in.screen_color * tex.a - rgb_mul * in.screen_color;
+    return vec4<f32>(rgb * in.opacity, tex.a * in.opacity);
 }
 
 @fragment
 fn fs_masked(in: VertexOut) -> @location(0) vec4<f32> {
     let tex = textureSample(t_color, s_linear, in.uv);
     let rgb_mul = tex.rgb * in.multiply_color;
-    let rgb = rgb_mul + in.screen_color - rgb_mul * in.screen_color;
+    let rgb = rgb_mul + in.screen_color * tex.a - rgb_mul * in.screen_color;
     let mask_uv = in.clip_coord.xy / in.clip_coord.w;
-    let mask_sample = textureSample(t_mask, s_mask, mask_uv);
-    let raw_mask = clamp(dot(mask_sample, u_clip.channel_flag), 0.0, 1.0);
+    let inside = step(u_clip.uv_bounds.x, mask_uv.x)
+        * step(u_clip.uv_bounds.y, mask_uv.y)
+        * step(mask_uv.x, u_clip.uv_bounds.z)
+        * step(mask_uv.y, u_clip.uv_bounds.w);
+    let safe_uv = clamp(mask_uv, u_clip.uv_clamp.xy, u_clip.uv_clamp.zw);
+    let mask_sample = textureSample(t_mask, s_mask, safe_uv);
+    let raw_mask = clamp(dot(mask_sample, u_clip.channel_flag), 0.0, 1.0) * inside;
     let mask_alpha = select(raw_mask, 1.0 - raw_mask, u_clip.inverted.x > 0.5);
-    let alpha = tex.a * in.opacity;
-    return vec4<f32>(rgb * alpha, alpha) * mask_alpha;
+    return vec4<f32>(rgb * in.opacity, tex.a * in.opacity) * mask_alpha;
 }
 "#;
 
@@ -393,7 +402,12 @@ pub struct Live2DRenderer {
     transform_buffer: wgpu::Buffer,
     transform_bind_group: wgpu::BindGroup,
 
-    // Mask atlas + dynamic uniform buffers
+    // Mask atlas + dynamic uniform buffers (resized automatically for 64+ / 256+ clipping contexts)
+    sampler: wgpu::Sampler,
+    mask_uniform_bgl: wgpu::BindGroupLayout,
+    clip_bgl: wgpu::BindGroupLayout,
+    mask_atlas_size: u32,
+    clip_capacity: usize,
     _mask_texture: wgpu::Texture,
     mask_view: wgpu::TextureView,
     mask_uniform_buffer: wgpu::Buffer,
@@ -480,10 +494,21 @@ impl Live2DRenderer {
             ..ModelAnimator::default()
         };
 
-        // Stabilize physics in the clean default pose first and compute tight visual framing bounds.
+        // Stabilize physics and settle Pose3 in the clean default pose first so inactive arm
+        // variants hidden by Pose3 do not inflate the tight visual framing bounds.
         let mut runtime = model.runtime().clone();
         runtime.stabilize_physics();
         let _ = animator.update(&mut runtime, 0.0);
+        for &part_idx in &pose_part_indices {
+            if let Some(cur) = runtime.part_opacity_by_index(part_idx) {
+                runtime.set_part_opacity_by_index(part_idx, if cur >= 0.5 { 1.0 } else { 0.0 });
+            }
+        }
+        runtime.apply_pose(10.0);
+        for &part_idx in &pose_part_indices {
+            runtime.set_part_opacity_by_index(part_idx, 1.0);
+        }
+        let _ = runtime.update_meshes();
         let model_bounds = ModelBounds::from_default_pose(canvas, runtime.meshes());
 
         let device = gpu.device();
@@ -704,7 +729,7 @@ impl Live2DRenderer {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(96),
+                        min_binding_size: wgpu::BufferSize::new(128),
                     },
                     count: None,
                 },
@@ -746,6 +771,7 @@ impl Live2DRenderer {
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
+            let premul_rgba = premultiply_rgba8(decoded.rgba());
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &tex,
@@ -753,7 +779,7 @@ impl Live2DRenderer {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                decoded.rgba(),
+                &premul_rgba,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(decoded.width() * 4),
@@ -803,71 +829,15 @@ impl Live2DRenderer {
             }],
         });
 
-        // Shared 4-channel RGBA mask atlas
-        let mask_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("live2d mask atlas"),
-            size: wgpu::Extent3d {
-                width: MASK_ATLAS_SIZE,
-                height: MASK_ATLAS_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let mask_view = mask_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let mask_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("live2d mask dynamic ub"),
-            size: (MAX_CLIPPING_CONTEXTS * UNIFORM_ALIGN) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mask_uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("live2d mask uniform bg"),
-            layout: &mask_uniform_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &mask_uniform_buffer,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(96),
-                }),
-            }],
-        });
-
-        let clip_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("live2d clip dynamic ub"),
-            size: (MAX_CLIPPING_CONTEXTS * UNIFORM_ALIGN) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let clip_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("live2d clip bg"),
-            layout: &clip_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &clip_uniform_buffer,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(96),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&mask_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
+        // Shared 4-channel RGBA mask atlas (starts at 1024x1024 / 36 contexts; lazily upgrades to
+        // 2048x2048 + grown uniform buffers when a model uses > 36 clipping masks).
+        let mask_atlas_size = INITIAL_MASK_ATLAS_SIZE;
+        let clip_capacity = INITIAL_CLIP_CAPACITY;
+        let (mask_texture, mask_view) = create_mask_atlas_texture(device, mask_atlas_size);
+        let (mask_uniform_buffer, mask_uniform_bind_group) =
+            create_mask_uniform_resources(device, &mask_uniform_bgl, clip_capacity);
+        let (clip_uniform_buffer, clip_bind_group) =
+            create_clip_uniform_resources(device, &clip_bgl, &mask_view, &sampler, clip_capacity);
 
         // Pipelines
         let vertex_layout = drawable_vertex_layout();
@@ -1003,6 +973,11 @@ impl Live2DRenderer {
             textures,
             transform_buffer,
             transform_bind_group,
+            sampler,
+            mask_uniform_bgl,
+            clip_bgl,
+            mask_atlas_size,
+            clip_capacity,
             _mask_texture: mask_texture,
             mask_view,
             mask_uniform_buffer,
@@ -1022,8 +997,8 @@ impl Live2DRenderer {
             draw_slices: Vec::with_capacity(drawable_count),
             drawable_infos: Vec::with_capacity(drawable_count),
             drawable_to_ctx_scratch: Vec::with_capacity(drawable_count),
-            mask_ub_scratch: Vec::with_capacity(MAX_CLIPPING_CONTEXTS * UNIFORM_ALIGN),
-            clip_ub_scratch: Vec::with_capacity(MAX_CLIPPING_CONTEXTS * UNIFORM_ALIGN),
+            mask_ub_scratch: Vec::with_capacity(clip_capacity * UNIFORM_ALIGN),
+            clip_ub_scratch: Vec::with_capacity(clip_capacity * UNIFORM_ALIGN),
         })
     }
 
@@ -1345,63 +1320,100 @@ impl Live2DRenderer {
             queue.write_buffer(&self.vertex_buffer, 0, &self.vertex_scratch);
         }
 
-        // 2. Prepare clipping plan & upload dynamic mask/clip uniforms in one contiguous batch each.
-        let mut plan = ClippingPlan::from_drawables(&self.drawable_infos);
-        let clipping_ok = plan
-            .prepare_single_texture_masks(&self.drawable_infos)
-            .is_ok();
+        // 2. Prepare dynamic clipping plan (supports 64 / 144 / 256+ clipping contexts, normal &
+        // inverted) and upload dynamic mask/clip uniforms in one contiguous batch each.
+        let clip_contexts = build_dynamic_clip_plan(&self.drawable_infos);
         self.drawable_to_ctx_scratch.clear();
         self.drawable_to_ctx_scratch.resize(meshes.len(), None);
 
-        if clipping_ok && !plan.contexts().is_empty() {
-            let ctx_count = plan.contexts().len().min(MAX_CLIPPING_CONTEXTS);
+        if !clip_contexts.is_empty() {
+            let ctx_count = clip_contexts.len();
+            // Lazily upgrade the RGBA mask atlas from 1024x1024 to 2048x2048 when > 36 contexts
+            // are active (64 contexts -> 512x512 px per mask, 256 contexts -> 256x256 px per mask).
+            let mut need_rebuild_clip_bg = false;
+            if ctx_count > INITIAL_CLIP_CAPACITY && self.mask_atlas_size < LARGE_MASK_ATLAS_SIZE {
+                let (tex, view) = create_mask_atlas_texture(device, LARGE_MASK_ATLAS_SIZE);
+                self._mask_texture = tex;
+                self.mask_view = view;
+                self.mask_atlas_size = LARGE_MASK_ATLAS_SIZE;
+                need_rebuild_clip_bg = true;
+            }
+            if ctx_count > self.clip_capacity {
+                self.clip_capacity = ctx_count.next_power_of_two().max(64);
+                let (mask_ub, mask_bg) = create_mask_uniform_resources(
+                    device,
+                    &self.mask_uniform_bgl,
+                    self.clip_capacity,
+                );
+                self.mask_uniform_buffer = mask_ub;
+                self.mask_uniform_bind_group = mask_bg;
+                need_rebuild_clip_bg = true;
+            }
+            if need_rebuild_clip_bg {
+                let (clip_ub, clip_bg) = create_clip_uniform_resources(
+                    device,
+                    &self.clip_bgl,
+                    &self.mask_view,
+                    &self.sampler,
+                    self.clip_capacity,
+                );
+                self.clip_uniform_buffer = clip_ub;
+                self.clip_bind_group = clip_bg;
+            }
+
             let total_bytes = ctx_count * UNIFORM_ALIGN;
             self.mask_ub_scratch.clear();
             self.mask_ub_scratch.resize(total_bytes, 0);
             self.clip_ub_scratch.clear();
             self.clip_ub_scratch.resize(total_bytes, 0);
-            let mut any_ctx = false;
+            let half_texel = 0.5 / (self.mask_atlas_size as f32);
 
-            for (ctx_idx, ctx) in plan.contexts().iter().take(ctx_count).enumerate() {
-                let (Some(layout), Some(mat_mask), Some(mat_draw)) =
-                    (ctx.layout(), ctx.matrix_for_mask(), ctx.matrix_for_draw())
-                else {
-                    continue;
-                };
-
-                let bounds = layout.bounds();
+            for (ctx_idx, ctx) in clip_contexts.iter().enumerate() {
+                let [lx, ly, lw, lh] = ctx.layout_rect;
                 let clip_bounds = [
-                    bounds.x() * 2.0 - 1.0,
-                    bounds.y() * 2.0 - 1.0,
-                    (bounds.x() + bounds.width()) * 2.0 - 1.0,
-                    (bounds.y() + bounds.height()) * 2.0 - 1.0,
+                    lx * 2.0 - 1.0,
+                    ly * 2.0 - 1.0,
+                    (lx + lw) * 2.0 - 1.0,
+                    (ly + lh) * 2.0 - 1.0,
                 ];
                 let mut mask_ub = [0.0f32; 24];
-                mask_ub[0..16].copy_from_slice(mat_mask.as_slice());
-                mask_ub[16..20].copy_from_slice(&layout.channel_flag());
+                mask_ub[0..16].copy_from_slice(&ctx.matrix_for_mask);
+                mask_ub[16..20].copy_from_slice(&ctx.channel_flag);
                 mask_ub[20..24].copy_from_slice(&clip_bounds);
                 let packed_mask = pack_f32_24(&mask_ub);
                 let base = ctx_idx * UNIFORM_ALIGN;
                 self.mask_ub_scratch[base..base + packed_mask.len()].copy_from_slice(&packed_mask);
 
-                let mut clip_ub = [0.0f32; 24];
-                clip_ub[0..16].copy_from_slice(mat_draw.as_slice());
-                clip_ub[16..20].copy_from_slice(&layout.channel_flag());
-                clip_ub[20] = if ctx.inverted() { 1.0 } else { 0.0 };
-                let packed_clip = pack_f32_24(&clip_ub);
-                self.clip_ub_scratch[base..base + packed_clip.len()].copy_from_slice(&packed_clip);
-                any_ctx = true;
+                // Texture UV tile bounds (`v` is flipped relative to NDC `ly`).
+                let u_min = lx;
+                let u_max = lx + lw;
+                let v_min = 1.0 - (ly + lh);
+                let v_max = 1.0 - ly;
+                let uv_bounds = [u_min, v_min, u_max, v_max];
+                let uv_clamp = [
+                    (u_min + half_texel).min(u_max),
+                    (v_min + half_texel).min(v_max),
+                    (u_max - half_texel).max(u_min),
+                    (v_max - half_texel).max(v_min),
+                ];
 
-                for &d_idx in ctx.drawable_indices() {
+                let mut clip_ub = [0.0f32; 32];
+                clip_ub[0..16].copy_from_slice(&ctx.matrix_for_draw);
+                clip_ub[16..20].copy_from_slice(&ctx.channel_flag);
+                clip_ub[20] = if ctx.inverted { 1.0 } else { 0.0 };
+                clip_ub[24..28].copy_from_slice(&uv_bounds);
+                clip_ub[28..32].copy_from_slice(&uv_clamp);
+                let packed_clip = pack_f32_32(&clip_ub);
+                self.clip_ub_scratch[base..base + packed_clip.len()].copy_from_slice(&packed_clip);
+
+                for &d_idx in &ctx.drawable_indices {
                     if let Some(slot) = self.drawable_to_ctx_scratch.get_mut(d_idx) {
                         *slot = Some(ctx_idx);
                     }
                 }
             }
-            if any_ctx {
-                queue.write_buffer(&self.mask_uniform_buffer, 0, &self.mask_ub_scratch);
-                queue.write_buffer(&self.clip_uniform_buffer, 0, &self.clip_ub_scratch);
-            }
+            queue.write_buffer(&self.mask_uniform_buffer, 0, &self.mask_ub_scratch);
+            queue.write_buffer(&self.clip_uniform_buffer, 0, &self.clip_ub_scratch);
         }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1409,7 +1421,7 @@ impl Live2DRenderer {
         });
 
         // 3. Render clipping mask atlas pass (when needed).
-        if clipping_ok && !plan.contexts().is_empty() {
+        if !clip_contexts.is_empty() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("live2d mask pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1428,14 +1440,11 @@ impl Live2DRenderer {
             });
 
             pass.set_pipeline(&self.pipeline_mask);
-            for (ctx_idx, ctx) in plan.contexts().iter().enumerate() {
-                if ctx_idx >= MAX_CLIPPING_CONTEXTS {
-                    break;
-                }
+            for (ctx_idx, ctx) in clip_contexts.iter().enumerate() {
                 let dyn_offset = (ctx_idx * UNIFORM_ALIGN) as u32;
                 pass.set_bind_group(0, &self.mask_uniform_bind_group, &[dyn_offset]);
 
-                for &raw_mask_idx in ctx.masks() {
+                for &raw_mask_idx in &ctx.masks {
                     let Ok(mask_idx) = usize::try_from(raw_mask_idx) else {
                         continue;
                     };
@@ -1981,6 +1990,268 @@ pub fn parse_live2d_bg_color(raw: &str) -> Option<[f32; 3]> {
     }
 }
 
+/// One packed dynamic clipping context supporting arbitrary (> 36) mask counts on a 4-channel atlas.
+#[derive(Debug, Clone)]
+struct DynamicClipContext {
+    masks: Vec<i32>,
+    inverted: bool,
+    drawable_indices: Vec<usize>,
+    channel_flag: [f32; 4],
+    /// Normalized `(lx, ly, lw, lh)` tile rect inside `[0, 1]` (NDC bottom-up Y convention).
+    layout_rect: [f32; 4],
+    matrix_for_mask: [f32; 16],
+    matrix_for_draw: [f32; 16],
+}
+
+/// Computes `(channel_flag, [lx, ly, lw, lh])` for arbitrary `total` clipping contexts packed
+/// evenly across the 4 RGBA channels (`1..=256+`, never capped at 36).
+fn pack_dynamic_clip_slots(total: usize) -> Vec<([f32; 4], [f32; 4])> {
+    const CHANNEL_FLAGS: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut out = Vec::with_capacity(total);
+    for (ch, &flag) in CHANNEL_FLAGS.iter().enumerate() {
+        let ch_count = total / 4 + usize::from(ch < total % 4);
+        if ch_count == 0 {
+            continue;
+        }
+        let (cols, rows) = match ch_count {
+            1 => (1usize, 1usize),
+            2 => (2, 1),
+            3 | 4 => (2, 2),
+            5..=9 => (3, 3),
+            n => {
+                let c = (n as f32).sqrt().ceil().max(1.0) as usize;
+                let r = n.div_ceil(c);
+                (c, r)
+            }
+        };
+        let cell_w = 1.0 / (cols as f32);
+        let cell_h = 1.0 / (rows as f32);
+        for cell in 0..ch_count {
+            let col = cell % cols;
+            let row = cell / cols;
+            out.push((
+                flag,
+                [col as f32 * cell_w, row as f32 * cell_h, cell_w, cell_h],
+            ));
+        }
+    }
+    out
+}
+
+/// Builds a dynamic 4-channel RGBA clipping plan for all visible masked drawables, supporting
+/// models with 64, 144, 256+ unique clipping mask sets (normal and inverted).
+fn build_dynamic_clip_plan(drawables: &[DrawableInfo]) -> Vec<DynamicClipContext> {
+    struct Group {
+        masks: Vec<i32>,
+        inverted: bool,
+        drawable_indices: Vec<usize>,
+        bounds: [f32; 4], // min_x, min_y, max_x, max_y
+    }
+
+    let mut groups: Vec<Group> = Vec::new();
+    for (d_idx, info) in drawables.iter().enumerate() {
+        if !info.is_visible() || info.masks().is_empty() {
+            continue;
+        }
+        let Some(rect) = info.bounds() else {
+            continue;
+        };
+        let mut key: Vec<i32> = info.masks().to_vec();
+        key.sort_unstable();
+        key.dedup();
+        let min_x = rect.x();
+        let min_y = rect.y();
+        let max_x = rect.x() + rect.width();
+        let max_y = rect.y() + rect.height();
+
+        if let Some(g) = groups
+            .iter_mut()
+            .find(|g| g.inverted == info.inverted_mask() && g.masks == key)
+        {
+            g.drawable_indices.push(d_idx);
+            g.bounds[0] = g.bounds[0].min(min_x);
+            g.bounds[1] = g.bounds[1].min(min_y);
+            g.bounds[2] = g.bounds[2].max(max_x);
+            g.bounds[3] = g.bounds[3].max(max_y);
+        } else {
+            groups.push(Group {
+                masks: key,
+                inverted: info.inverted_mask(),
+                drawable_indices: vec![d_idx],
+                bounds: [min_x, min_y, max_x, max_y],
+            });
+        }
+    }
+
+    if groups.is_empty() {
+        return Vec::new();
+    }
+
+    let slots = pack_dynamic_clip_slots(groups.len());
+    let mut contexts = Vec::with_capacity(groups.len());
+    for (group, (channel_flag, layout_rect)) in groups.into_iter().zip(slots) {
+        let raw_w = (group.bounds[2] - group.bounds[0]).max(1e-4);
+        let raw_h = (group.bounds[3] - group.bounds[1]).max(1e-4);
+        let margin_x = raw_w * 0.05;
+        let margin_y = raw_h * 0.05;
+        let bx = group.bounds[0] - margin_x;
+        let by = group.bounds[1] - margin_y;
+        let bw = raw_w + margin_x * 2.0;
+        let bh = raw_h + margin_y * 2.0;
+
+        let [lx, ly, lw, lh] = layout_rect;
+        let sx = lw / bw;
+        let sy = lh / bh;
+        let tx_u = -bx * sx + lx;
+        let ty_ndc_norm = -by * sy + ly;
+        let ty_v = 1.0 - ly + by * sy;
+
+        let matrix_for_mask = [
+            sx * 2.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            sy * 2.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            tx_u * 2.0 - 1.0,
+            ty_ndc_norm * 2.0 - 1.0,
+            0.0,
+            1.0,
+        ];
+        let matrix_for_draw = [
+            sx, 0.0, 0.0, 0.0, 0.0, -sy, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, tx_u, ty_v, 0.0, 1.0,
+        ];
+
+        contexts.push(DynamicClipContext {
+            masks: group.masks,
+            inverted: group.inverted,
+            drawable_indices: group.drawable_indices,
+            channel_flag,
+            layout_rect,
+            matrix_for_mask,
+            matrix_for_draw,
+        });
+    }
+    contexts
+}
+
+/// Converts straight-alpha RGBA8 pixels to premultiplied-alpha RGBA8 for bleed-free GPU linear filtering.
+fn premultiply_rgba8(straight: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(straight.len());
+    for px in straight.as_chunks::<4>().0 {
+        let a = u16::from(px[3]);
+        if a == 255 {
+            out.extend_from_slice(px);
+        } else if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let r = ((u16::from(px[0]) * a + 127) / 255) as u8;
+            let g = ((u16::from(px[1]) * a + 127) / 255) as u8;
+            let b = ((u16::from(px[2]) * a + 127) / 255) as u8;
+            out.extend_from_slice(&[r, g, b, px[3]]);
+        }
+    }
+    out
+}
+
+fn create_mask_atlas_texture(
+    device: &wgpu::Device,
+    atlas_size: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("live2d mask atlas"),
+        size: wgpu::Extent3d {
+            width: atlas_size,
+            height: atlas_size,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn create_mask_uniform_resources(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    capacity: usize,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("live2d mask dynamic ub"),
+        size: (capacity.max(1) * UNIFORM_ALIGN) as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("live2d mask uniform bg"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buffer,
+                offset: 0,
+                size: wgpu::BufferSize::new(96),
+            }),
+        }],
+    });
+    (buffer, bind_group)
+}
+
+fn create_clip_uniform_resources(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    mask_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    capacity: usize,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("live2d clip dynamic ub"),
+        size: (capacity.max(1) * UNIFORM_ALIGN) as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("live2d clip bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(128),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(mask_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (buffer, bind_group)
+}
+
 fn pack_f32_16(floats: &[f32; 16]) -> [u8; 64] {
     let mut out = [0u8; 64];
     for (i, &f) in floats.iter().enumerate() {
@@ -1991,6 +2262,14 @@ fn pack_f32_16(floats: &[f32; 16]) -> [u8; 64] {
 
 fn pack_f32_24(floats: &[f32; 24]) -> [u8; 96] {
     let mut out = [0u8; 96];
+    for (i, &f) in floats.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&f.to_ne_bytes());
+    }
+    out
+}
+
+fn pack_f32_32(floats: &[f32; 32]) -> [u8; 128] {
+    let mut out = [0u8; 128];
     for (i, &f) in floats.iter().enumerate() {
         out[i * 4..(i + 1) * 4].copy_from_slice(&f.to_ne_bytes());
     }
@@ -2029,5 +2308,45 @@ mod tests {
         assert_eq!(blend_mode_index(Moc3DrawableBlendMode::Normal), 0);
         assert_eq!(blend_mode_index(Moc3DrawableBlendMode::Additive), 1);
         assert_eq!(blend_mode_index(Moc3DrawableBlendMode::Multiplicative), 2);
+    }
+
+    #[test]
+    fn dynamic_clip_slots_support_64_and_256_masks_without_overlap() {
+        for count in [1usize, 36, 64, 144, 256] {
+            let slots = pack_dynamic_clip_slots(count);
+            assert_eq!(slots.len(), count);
+            // Every tile must fit strictly within [0, 1] x [0, 1] and no two tiles in the same
+            // RGBA channel may overlap.
+            for (i, (flag_i, rect_i)) in slots.iter().enumerate() {
+                assert!(rect_i[0] >= -1e-6 && rect_i[1] >= -1e-6);
+                assert!(rect_i[0] + rect_i[2] <= 1.0 + 1e-5);
+                assert!(rect_i[1] + rect_i[3] <= 1.0 + 1e-5);
+                for (flag_j, rect_j) in slots.iter().skip(i + 1) {
+                    if flag_i != flag_j {
+                        continue;
+                    }
+                    let overlap_x = rect_i[0] + 1e-5 < rect_j[0] + rect_j[2]
+                        && rect_j[0] + 1e-5 < rect_i[0] + rect_i[2];
+                    let overlap_y = rect_i[1] + 1e-5 < rect_j[1] + rect_j[3]
+                        && rect_j[1] + 1e-5 < rect_i[1] + rect_i[3];
+                    assert!(
+                        !(overlap_x && overlap_y),
+                        "overlapping clip tiles for count={count}: {rect_i:?} vs {rect_j:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn premultiply_rgba8_eliminates_edge_color_leak_at_zero_alpha() {
+        let straight = [255, 128, 64, 0, 200, 100, 50, 128, 10, 20, 30, 255];
+        let premul = premultiply_rgba8(&straight);
+        assert_eq!(&premul[0..4], &[0, 0, 0, 0]);
+        assert_eq!(premul[4], 100);
+        assert_eq!(premul[5], 50);
+        assert_eq!(premul[6], 25);
+        assert_eq!(premul[7], 128);
+        assert_eq!(&premul[8..12], &[10, 20, 30, 255]);
     }
 }

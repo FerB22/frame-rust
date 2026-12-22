@@ -15,7 +15,9 @@ use raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
 };
 use serde::Serialize;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmGetColorizationColor,
@@ -24,6 +26,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::CreateSolidBrush;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
@@ -42,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR};
 
+use crate::i18n::tr_or;
 use crate::protocol::APP_LOGO_PNG;
 
 static NEXT_UI_CLASS_ID: AtomicUsize = AtomicUsize::new(1);
@@ -350,6 +354,20 @@ impl UiWindow {
     }
 }
 
+/// Drains all pending Win32 messages on the current UI thread even when no top-level window is
+/// open (closed to system tray), preventing stale queued messages from starving
+/// [`wait_for_ui_messages_or_event`] or spinning the tray loop.
+pub fn pump_thread_messages() {
+    let mut msg = MSG::default();
+    // SAFETY: Standard thread-local non-blocking Win32 message pump.
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+}
+
 /// Sleeps efficiently until either a Win32 UI/tray message arrives or `timeout_ms` elapses.
 ///
 /// Delivers 0 ms input/resize responsiveness with near-0% idle CPU usage.
@@ -367,6 +385,12 @@ pub fn wait_for_ui_messages_or_event(
     if let Some(ev) = wake_event
         && !ev.is_invalid()
     {
+        // Poll the auto-reset event non-blockingly first so a queued Win32 message can never
+        // mask an already-signaled duplicate-launch activation event.
+        // SAFETY: `ev` is a valid kernel event handle owned by `SingleInstanceGuard`.
+        if unsafe { WaitForSingleObject(ev, 0) } == WAIT_OBJECT_0 {
+            return true;
+        }
         let handles = [ev];
         // SAFETY: `ev` is a valid kernel event handle passed in a 1-element slice.
         let res = unsafe {
@@ -377,7 +401,12 @@ pub fn wait_for_ui_messages_or_event(
                 MWMO_INPUTAVAILABLE,
             )
         };
-        return res == windows::Win32::Foundation::WAIT_OBJECT_0;
+        if res == WAIT_OBJECT_0 {
+            return true;
+        }
+        // Re-check once after wakeup in case both a message and the event arrived together.
+        // SAFETY: `ev` is a valid kernel event handle owned by `SingleInstanceGuard`.
+        return unsafe { WaitForSingleObject(ev, 0) } == WAIT_OBJECT_0;
     }
     // SAFETY: `MsgWaitForMultipleObjectsEx` with 0 kernel handles safely sleeps on the thread message queue.
     unsafe {
@@ -389,23 +418,55 @@ pub fn wait_for_ui_messages_or_event(
 /// Opens a native Windows File Explorer dialog (`IFileOpenDialog`) filtered to wallpaper files
 /// (videos, GIFs, images, HTML web wallpapers, applications, and `.pkg` scenes).
 #[must_use]
-pub fn pick_wallpaper_file_dialog(owner: Option<HWND>) -> Option<PathBuf> {
-    let title_wide = encode_wide("Import Wallpaper File");
-    let f_all_n = encode_wide("All Supported Wallpapers");
+pub fn pick_wallpaper_file_dialog(owner: Option<HWND>, language: &str) -> Option<PathBuf> {
+    let title_wide = encode_wide(tr_or(
+        language,
+        "dialog.importFileTitle",
+        "Import Wallpaper File",
+    ));
+    let f_all_n = encode_wide(tr_or(
+        language,
+        "dialog.filter.all",
+        "All Supported Wallpapers",
+    ));
     let f_all_s = encode_wide(
         "*.mp4;*.mkv;*.webm;*.mov;*.avi;*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.html;*.htm;*.exe;*.pkg;*.json;*.zip;*.7z",
     );
-    let f_vid_n = encode_wide("Video & GIF (*.mp4, *.mkv, *.webm, *.gif)");
+    let f_vid_n = encode_wide(tr_or(
+        language,
+        "dialog.filter.video",
+        "Video & GIF (*.mp4, *.mkv, *.webm, *.gif)",
+    ));
     let f_vid_s = encode_wide("*.mp4;*.mkv;*.webm;*.mov;*.avi;*.gif");
-    let f_img_n = encode_wide("Images (*.png, *.jpg, *.webp)");
+    let f_img_n = encode_wide(tr_or(
+        language,
+        "dialog.filter.images",
+        "Images (*.png, *.jpg, *.webp)",
+    ));
     let f_img_s = encode_wide("*.png;*.jpg;*.jpeg;*.webp;*.bmp");
-    let f_web_n = encode_wide("Web & Application (*.html, *.exe)");
+    let f_web_n = encode_wide(tr_or(
+        language,
+        "dialog.filter.web",
+        "Web & Application (*.html, *.exe)",
+    ));
     let f_web_s = encode_wide("*.html;*.htm;*.exe");
-    let f_scn_n = encode_wide("Wallpaper Engine Scene (project.json, *.pkg)");
+    let f_scn_n = encode_wide(tr_or(
+        language,
+        "dialog.filter.scene",
+        "Wallpaper Engine Scene (project.json, *.pkg)",
+    ));
     let f_scn_s = encode_wide("project.json;*.pkg;scene.json");
-    let f_l2d_n = encode_wide("Live2D Cubism Model (*.model3.json)");
+    let f_l2d_n = encode_wide(tr_or(
+        language,
+        "dialog.filter.live2d",
+        "Live2D Cubism Model (*.model3.json)",
+    ));
     let f_l2d_s = encode_wide("*.model3.json");
-    let f_arc_n = encode_wide("Wallpaper & Live2D Archives (*.zip, *.7z)");
+    let f_arc_n = encode_wide(tr_or(
+        language,
+        "dialog.filter.archives",
+        "Wallpaper & Live2D Archives (*.zip, *.7z)",
+    ));
     let f_arc_s = encode_wide("*.zip;*.7z");
 
     let filters = [

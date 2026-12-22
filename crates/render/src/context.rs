@@ -1,11 +1,18 @@
 //! `wgpu` instance, adapter, device, and presentation strategy management.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::error::{RenderError, Result};
+
+/// Flush threshold for staged `queue.write_texture` uploads during scene loading.
+///
+/// Keeping pending upload batches bounded (~8 MiB) prevents `wgpu`'s DX12 `UPLOAD` heap
+/// (counted as Shared GPU Memory on discrete GPUs) from ballooning to the entire scene's
+/// combined texture payload before frame 1 submits.
+const TEXTURE_UPLOAD_FLUSH_BYTES: usize = 8 * 1024 * 1024;
 
 /// DX12 swapchain presentation mechanism.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +23,10 @@ pub enum Dx12PresentationMode {
     DirectCompositionVisual,
     /// Traditional DXGI swapchain bound directly to the HWND (`CreateSwapChainForHwnd`).
     HwndSwapchain,
+    /// Legacy D3D11 Blt-model swapchain (`DXGI_SWAP_EFFECT_DISCARD`) sharing frames zero-copy
+    /// from D3D12 (`--presentation blt`). Always copies through DWM's redirection surface and can
+    /// never promote to DirectFlip / Independent Flip (issue #30 workaround for Windows 10 NVIDIA).
+    BltSwapchain,
 }
 
 /// GPU adapter power preference.
@@ -55,7 +66,10 @@ pub struct GpuContextConfig {
 impl Default for GpuContextConfig {
     fn default() -> Self {
         Self {
+            #[cfg(windows)]
             backend: GraphicsBackendPreference::Dx12,
+            #[cfg(not(windows))]
+            backend: GraphicsBackendPreference::Vulkan,
             dx12_presentation: Dx12PresentationMode::DirectCompositionVisual,
             power_profile: GpuPowerProfile::LowPower,
             allow_software_fallback: true,
@@ -84,6 +98,8 @@ pub struct GpuContext {
     queue: wgpu::Queue,
     summary: AdapterSummary,
     device_lost: Arc<AtomicBool>,
+    pending_upload_bytes: AtomicUsize,
+    upload_flush_lock: Mutex<()>,
 }
 
 impl GpuContext {
@@ -94,7 +110,9 @@ impl GpuContext {
             Dx12PresentationMode::DirectCompositionVisual => {
                 wgpu::Dx12SwapchainKind::DxgiFromVisual
             }
-            Dx12PresentationMode::HwndSwapchain => wgpu::Dx12SwapchainKind::DxgiFromHwnd,
+            Dx12PresentationMode::HwndSwapchain | Dx12PresentationMode::BltSwapchain => {
+                wgpu::Dx12SwapchainKind::DxgiFromHwnd
+            }
         };
 
         let mut backend_options = wgpu::BackendOptions::default();
@@ -205,7 +223,12 @@ impl GpuContext {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("frame-rust-device"),
             required_features,
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_limits: wgpu::Limits {
+                // Effects passing a neighbourhood of UVs (outlines, oscilloscopes) need more
+                // varyings than the downlevel default allows.
+                max_inter_stage_shader_variables: adapter.limits().max_inter_stage_shader_variables,
+                ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
+            },
             default_queue: wgpu::QueueDescriptor {
                 label: Some("frame-rust-queue"),
             },
@@ -236,6 +259,8 @@ impl GpuContext {
                 dx12_presentation: config.dx12_presentation,
             },
             device_lost,
+            pending_upload_bytes: AtomicUsize::new(0),
+            upload_flush_lock: Mutex::new(()),
         })
     }
 
@@ -282,6 +307,33 @@ impl GpuContext {
             submission_index: None,
             timeout: Some(std::time::Duration::from_millis(200)),
         });
+    }
+
+    /// Accounts for bytes staged via `queue.write_texture` and flushes once the pending batch
+    /// reaches [`TEXTURE_UPLOAD_FLUSH_BYTES`] so D3D12 `UPLOAD` heaps stay compact during load.
+    pub(crate) fn record_texture_upload_bytes(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let total = self.pending_upload_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        if total >= TEXTURE_UPLOAD_FLUSH_BYTES
+            && let Ok(_guard) = self.upload_flush_lock.lock()
+            && self.pending_upload_bytes.load(Ordering::Acquire) >= TEXTURE_UPLOAD_FLUSH_BYTES
+        {
+            self.pending_upload_bytes.store(0, Ordering::Release);
+            self.queue.submit(std::iter::empty());
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+    }
+
+    /// Flushes all pending staged texture/buffer uploads and waits for GPU copy completion
+    /// so `wgpu` reclaims load-time staging buffers immediately.
+    pub fn flush_uploads(&self) {
+        if let Ok(_guard) = self.upload_flush_lock.lock() {
+            self.pending_upload_bytes.store(0, Ordering::Release);
+            self.queue.submit(std::iter::empty());
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        }
     }
 
     /// Returns `true` if the active GPU device supports hardware BC1/BC2/BC3 texture compression.

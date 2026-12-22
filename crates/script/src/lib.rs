@@ -477,6 +477,8 @@ impl SceneScriptEngine {
         })
         .to_string();
         let state_u32 = snap.state.as_we_u32();
+        let pos_sec = snap.position_sec;
+        let dur_sec = snap.duration_sec;
         let _ = self.with_timeout(|ctx| {
             let dispatch: Function = ctx
                 .globals()
@@ -486,7 +488,7 @@ impl SceneScriptEngine {
                 .eval(format!("({props_json})"))
                 .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
             dispatch
-                .call::<_, ()>((props_obj, state_u32))
+                .call::<_, ()>((props_obj, state_u32, pos_sec, dur_sec))
                 .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
             Ok(())
         });
@@ -622,6 +624,21 @@ impl SceneScriptEngine {
         }
 
         Ok((ScriptHandle(id), after_init))
+    }
+
+    /// Configures spritesheet frame count and loop duration for a registered layer so
+    /// `thisLayer.getTextureAnimation()` exposes accurate `frameCount`, `duration`, `play()`,
+    /// `pause()`, `stop()`, and `getFrame()`.
+    pub fn set_layer_texture_animation(&mut self, name: &str, frame_count: usize, duration: f32) {
+        let name = name.to_string();
+        let _ = self.with_timeout(|ctx| {
+            let f: Function = ctx
+                .globals()
+                .get("__weSetLayerTexAnim")
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            f.call::<_, ()>((name, frame_count as i32, f64::from(duration)))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+        });
     }
 
     /// Advances global `engine.frametime`, `engine.runtime`, scheduled timers (`setTimeout`/`setInterval`),
@@ -1268,10 +1285,56 @@ export function update(v) {
             title: "Suburbs".into(),
             artist: "ChillLofi".into(),
             state: MediaPlaybackState::Playing,
+            position_sec: 12.5,
+            duration_sec: 180.0,
             ..Default::default()
         });
         assert_eq!(engine.update_string(h_artist, ""), "ChillLofi");
         assert!((engine.update_f32(h_sib, 1.0) - 0.42).abs() < 1e-4);
+    }
+
+    #[test]
+    fn media_timeline_and_status_listeners_receive_dispatched_events() {
+        use frame_audio::MediaPlaybackState;
+
+        let props = BTreeMap::new();
+        let mut engine = SceneScriptEngine::new((1920, 1080), &props).expect("init engine");
+        let script = r#"
+'use strict';
+let lastSummary = 'waiting';
+export function mediaStatusChanged(ev) {
+    if (ev && ev.enabled) lastSummary = 'enabled';
+}
+export function mediaTimelineChanged(ev) {
+    lastSummary = Math.round(ev.position) + '/' + Math.round(ev.duration);
+}
+export function update() {
+    return lastSummary;
+}
+"#;
+        let (h, _) = engine
+            .compile_property(
+                "lyrics_pos",
+                script,
+                None,
+                &props,
+                &ScriptValue::String("waiting".into()),
+                &ScriptLayerInfo {
+                    name: "Lyrics".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("compile timeline listener");
+        assert!(engine.uses_media());
+        engine.dispatch_media(&MediaMetadataSnapshot {
+            title: "Song".into(),
+            artist: "Band".into(),
+            state: MediaPlaybackState::Playing,
+            position_sec: 42.0,
+            duration_sec: 210.0,
+            ..Default::default()
+        });
+        assert_eq!(engine.update_string(h, ""), "42/210");
     }
 
     #[test]
@@ -1436,5 +1499,61 @@ export function init(value) {
             )
             .expect("compile extended API script");
         assert_eq!(init_val, ScriptValue::Float(42.0));
+    }
+
+    #[test]
+    fn texture_animation_stop_and_play_control_spritesheet_frames() {
+        let script = r#"
+'use strict';
+let started = false;
+export function update(value) {
+    const ani = thisLayer.getTextureAnimation();
+    if (!started) {
+        started = true;
+        ani.stop();
+        if (ani.frameCount !== 10 || Math.abs(ani.duration - 2.0) > 0.01) return false;
+        engine.setTimeout(() => { ani.play(); }, 500);
+    }
+    return value;
+}
+"#;
+        let props = BTreeMap::new();
+        let mut engine = SceneScriptEngine::new((1920, 1080), &props).expect("engine init");
+        let info = ScriptLayerInfo {
+            name: "firework".into(),
+            ..Default::default()
+        };
+        engine.register_layer_snapshot(&info);
+        engine.set_layer_texture_animation("firework", 10, 2.0);
+        let (handle, _) = engine
+            .compile_property(
+                "firework.visible",
+                script,
+                None,
+                &props,
+                &ScriptValue::Bool(true),
+                &info,
+            )
+            .expect("compile firework script");
+
+        let audio = AudioSpectrumSnapshot::default();
+        engine.begin_frame(0.1, 0.1, &audio, [0.0; 3]);
+        assert!(engine.update_bool(handle, true));
+        // Stopped on frame 0 while waiting for 500ms timeout.
+        let muts = engine.take_layer_mutations();
+        assert_eq!(muts["firework"].tex_frame, Some(0));
+
+        // Still stopped at t = 0.3s.
+        engine.begin_frame(0.2, 0.3, &audio, [0.0; 3]);
+        assert!(engine.update_bool(handle, true));
+        assert!(engine.take_layer_mutations().is_empty());
+
+        // Timer fires at t = 0.6s -> plays; advancing by 0.6s reaches frame 3 (0.6/2.0 * 10 = 3).
+        engine.begin_frame(0.3, 0.6, &audio, [0.0; 3]);
+        let _ = engine.update_bool(handle, true);
+        let _ = engine.take_layer_mutations();
+        engine.begin_frame(0.6, 1.2, &audio, [0.0; 3]);
+        let muts2 = engine.take_layer_mutations();
+        assert_eq!(muts2["firework"].tex_frame, Some(3));
     }
 }

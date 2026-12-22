@@ -7,9 +7,13 @@ use std::fs;
 use std::io::Cursor;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
-use std::time::UNIX_EPOCH;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageReader, Rgb, RgbImage};
@@ -43,6 +47,14 @@ pub const UI_ENTRY_URL: &str = "https://frameui.localhost/index.html";
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const STYLES_CSS: &str = include_str!("../assets/styles.css");
 const APP_JS: &str = include_str!("../assets/app.js");
+const YOUTUBE_JS: &str = include_str!("../assets/youtube.js");
+const MUSIC_JS: &str = include_str!("../assets/music.js");
+
+/// Embedded Simplified Chinese translation catalog (served only when `zh-CN` is selected).
+pub const ZH_CN_JSON: &str = include_str!("../assets/i18n/zh-CN.json");
+
+/// Embedded Turkish translation catalog (served only when `tr` is selected).
+pub const TR_JSON: &str = include_str!("../assets/i18n/tr.json");
 
 /// Embedded `frame-rust` application logo PNG (used in the UI header and taskbar).
 pub const APP_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
@@ -77,6 +89,7 @@ impl PreviewRegistry {
 /// Handles a WebView2 custom-protocol request for `https://frameui.localhost/...`.
 pub fn serve_ui_request(
     previews: &PreviewRegistry,
+    language: &str,
     request: &Request<Vec<u8>>,
 ) -> Response<Cow<'static, [u8]>> {
     let raw_path = request.uri().path();
@@ -90,6 +103,24 @@ pub fn serve_ui_request(
             "application/javascript; charset=utf-8",
             APP_JS,
         ),
+        "youtube.js" => text_response(
+            StatusCode::OK,
+            "application/javascript; charset=utf-8",
+            YOUTUBE_JS,
+        ),
+        "music.js" => text_response(
+            StatusCode::OK,
+            "application/javascript; charset=utf-8",
+            MUSIC_JS,
+        ),
+        "i18n/zh-CN.json" if language == "zh-CN" => text_response(
+            StatusCode::OK,
+            "application/json; charset=utf-8",
+            ZH_CN_JSON,
+        ),
+        "i18n/tr.json" if language == "tr" => {
+            text_response(StatusCode::OK, "application/json; charset=utf-8", TR_JSON)
+        }
         "logo.png" => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "image/png")
@@ -307,8 +338,17 @@ fn extract_video_frame_shell(path: &Path) -> Option<RgbImage> {
 }
 
 /// Fallback native video cover frame extractor via Windows Media Foundation (`IMFSourceReader`),
-/// ensuring local `.mp4`/`.mov`/`.wmv` covers still generate even when Explorer thumbnails are disabled.
-fn extract_video_frame_mf(path: &Path) -> Option<RgbImage> {
+/// ensuring local `.mp4`/`.mov`/`.wmv` covers still generate even when Explorer thumbnails are
+/// disabled or when open-GOP MP4s have an empty `stss` sync-sample table (`stss count=0`).
+pub(crate) fn extract_video_frame_mf(path: &Path) -> Option<RgbImage> {
+    // Try seeking to 1.0s first so videos that fade in from black show a recognizable cover frame;
+    // if the file lacks a seekable keyframe table (`stss count=0`) or is shorter than 1s, open a
+    // clean reader starting directly at frame 0 with no seek.
+    extract_video_frame_mf_at(path, Some(10_000_000))
+        .or_else(|| extract_video_frame_mf_at(path, None))
+}
+
+fn extract_video_frame_mf_at(path: &Path, seek_hns: Option<i64>) -> Option<RgbImage> {
     let _com = ComInitGuard::init();
     let _mf = MfInitGuard::start()?;
 
@@ -331,34 +371,34 @@ fn extract_video_frame_mf(path: &Path) -> Option<RgbImage> {
     unsafe {
         out_type
             .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-            .ok()?;
-        out_type
-            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
-            .ok()?;
-        reader
-            .SetCurrentMediaType(stream_idx, None, &out_type)
-            .ok()?;
+            .and_then(|()| out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32))
+            .and_then(|()| reader.SetCurrentMediaType(stream_idx, None, &out_type))
     }
+    .ok()?;
 
     // SAFETY: Queries negotiated frame size and stride from the configured video stream.
     let cur_type = unsafe { reader.GetCurrentMediaType(stream_idx) }.ok()?;
     // SAFETY: `cur_type` is a valid `IMFMediaType`.
     let packed_size = unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE) }.ok()?;
-    let width = ((packed_size >> 32) as u32).clamp(1, 4096);
-    let height = ((packed_size & 0xFFFF_FFFF) as u32).clamp(1, 4096);
+    let mut width = ((packed_size >> 32) as u32).clamp(1, 4096);
+    let mut height = ((packed_size & 0xFFFF_FFFF) as u32).clamp(1, 4096);
     // SAFETY: `cur_type` is a valid `IMFMediaType`.
     let mut stride = unsafe { cur_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
         .map(|v| v as i32)
         .unwrap_or((width * 4) as i32);
 
-    // Seek to 1.0s first so videos that fade in from black show a recognizable frame; fall back to 0s.
-    let one_sec = PROPVARIANT::from(10_000_000i64);
-    let guid_null = GUID::zeroed();
-    // SAFETY: Best-effort seek on initialized `IMFSourceReader`.
-    let seeked = unsafe { reader.SetCurrentPosition(&guid_null, &one_sec) }.is_ok();
-    let mut retried_start = !seeked;
+    if let Some(pos_hns) = seek_hns {
+        let pos = PROPVARIANT::from(pos_hns);
+        let guid_null = GUID::zeroed();
+        // SAFETY: Best-effort seek on initialized `IMFSourceReader`.
+        if unsafe { reader.SetCurrentPosition(&guid_null, &pos) }.is_err() {
+            return None;
+        }
+    }
 
-    for _ in 0..8 {
+    // Allow up to 64 read steps so High-Profile B-frame buffering, `CURRENTMEDIATYPECHANGED`,
+    // and stream ticks reliably yield their first decoded frame.
+    for _ in 0..64 {
         let mut flags: u32 = 0;
         let mut sample = None;
         // SAFETY: Synchronous read of one decoded video frame from `reader`.
@@ -377,8 +417,17 @@ fn extract_video_frame_mf(path: &Path) -> Option<RgbImage> {
             return None;
         }
         if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
-            // SAFETY: Re-queries media type if decoder updated alignment on first sample.
+            // SAFETY: Re-queries media type if decoder updated dimensions/alignment on first sample.
             if let Ok(nt) = unsafe { reader.GetCurrentMediaType(stream_idx) } {
+                // SAFETY: `nt` is a valid `IMFMediaType` returned by `GetCurrentMediaType`.
+                if let Ok(ps) = unsafe { nt.GetUINT64(&MF_MT_FRAME_SIZE) } {
+                    let nw = (ps >> 32) as u32;
+                    let nh = (ps & 0xFFFF_FFFF) as u32;
+                    if nw > 0 && nh > 0 {
+                        width = nw.clamp(1, 4096);
+                        height = nh.clamp(1, 4096);
+                    }
+                }
                 // SAFETY: `nt` is a valid `IMFMediaType` returned by `GetCurrentMediaType`.
                 if let Ok(ns) = unsafe { nt.GetUINT32(&MF_MT_DEFAULT_STRIDE) } {
                     stride = ns as i32;
@@ -386,14 +435,6 @@ fn extract_video_frame_mf(path: &Path) -> Option<RgbImage> {
             }
         }
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-            if !retried_start {
-                retried_start = true;
-                let zero = PROPVARIANT::from(0i64);
-                // SAFETY: Rewinds short clip back to timestamp 0.
-                if unsafe { reader.SetCurrentPosition(&guid_null, &zero) }.is_ok() {
-                    continue;
-                }
-            }
             return None;
         }
         let Some(sample) = sample else {
@@ -481,8 +522,82 @@ fn extract_video_frame_mf(path: &Path) -> Option<RgbImage> {
     None
 }
 
+/// Final fallback video cover extractor via short-lived `frame-tools video-thumb` (`libmpv`).
+///
+/// Handles containers and codecs that Windows Shell and Media Foundation reject — notably open-GOP
+/// MP4 files with an empty `stss` sync-sample table (`stss count=0`), `.webm` (VP8/VP9/AV1),
+/// `.mkv`, and HEVC without Microsoft's paid codec extension — without mapping `libmpv-2.dll` into
+/// the long-lived `frame-ui` process.
+fn extract_video_frame_worker(path: &Path) -> Option<RgbImage> {
+    static WORKER_THUMB_LOCK: Mutex<()> = Mutex::new(());
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let worker = crate::supervisor::resolve_worker_executable();
+    if !worker.is_file() {
+        return None;
+    }
+
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    let _guard = WORKER_THUMB_LOCK.lock().ok()?;
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = TempFileGuard(
+        std::env::temp_dir().join(format!("frame_ui_vthumb_{}_{seq}.jpg", std::process::id())),
+    );
+
+    let mut child = Command::new(&worker)
+        .arg("video-thumb")
+        .arg(path)
+        .arg(&tmp.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let succeeded = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if !succeeded {
+        return None;
+    }
+
+    let bytes = fs::read(&tmp.0).ok()?;
+    ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()
+        .map(DynamicImage::into_rgb8)
+}
+
 fn build_video_thumbnail_jpeg(path: &Path) -> Option<Vec<u8>> {
-    let rgb = extract_video_frame_shell(path).or_else(|| extract_video_frame_mf(path))?;
+    let rgb = extract_video_frame_shell(path)
+        .or_else(|| extract_video_frame_mf(path))
+        .or_else(|| extract_video_frame_worker(path))?;
     let dyn_img = DynamicImage::ImageRgb8(rgb);
     let resized = if dyn_img.width() > 480 || dyn_img.height() > 270 {
         dyn_img.thumbnail(480, 270).to_rgb8()
@@ -703,14 +818,14 @@ mod tests {
             .uri("https://frameui.localhost/preview/..%2Fsecret.png")
             .body(Vec::new())
             .unwrap();
-        let resp = serve_ui_request(&registry, &bad_req);
+        let resp = serve_ui_request(&registry, "en", &bad_req);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         let missing_req = Request::builder()
             .uri("https://frameui.localhost/preview/nonexistent")
             .body(Vec::new())
             .unwrap();
-        let resp2 = serve_ui_request(&registry, &missing_req);
+        let resp2 = serve_ui_request(&registry, "en", &missing_req);
         assert_eq!(resp2.status(), StatusCode::NOT_FOUND);
     }
 
@@ -732,15 +847,61 @@ mod tests {
             .body(Vec::new())
             .unwrap();
         assert_eq!(
-            serve_ui_request(&registry, &html_req).status(),
+            serve_ui_request(&registry, "en", &html_req).status(),
             StatusCode::OK
+        );
+
+        let i18n_req = Request::builder()
+            .uri("https://frameui.localhost/i18n/zh-CN.json")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            serve_ui_request(&registry, "en", &i18n_req).status(),
+            StatusCode::NOT_FOUND
+        );
+        let i18n_resp = serve_ui_request(&registry, "zh-CN", &i18n_req);
+        assert_eq!(i18n_resp.status(), StatusCode::OK);
+        assert_eq!(
+            i18n_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json; charset=utf-8"
+        );
+        let value: serde_json::Value = serde_json::from_slice(i18n_resp.body()).unwrap();
+        assert_eq!(
+            value.get("tray.exit").and_then(serde_json::Value::as_str),
+            Some("退出")
+        );
+
+        let tr_req = Request::builder()
+            .uri("https://frameui.localhost/i18n/tr.json")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            serve_ui_request(&registry, "en", &tr_req).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            serve_ui_request(&registry, "zh-CN", &tr_req).status(),
+            StatusCode::NOT_FOUND
+        );
+        let tr_resp = serve_ui_request(&registry, "tr", &tr_req);
+        assert_eq!(tr_resp.status(), StatusCode::OK);
+        assert_eq!(
+            tr_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json; charset=utf-8"
+        );
+        let tr_value: serde_json::Value = serde_json::from_slice(tr_resp.body()).unwrap();
+        assert_eq!(
+            tr_value
+                .get("tray.exit")
+                .and_then(serde_json::Value::as_str),
+            Some("Çıkış")
         );
 
         let prev_req = Request::builder()
             .uri("https://frameui.localhost/preview/item_0")
             .body(Vec::new())
             .unwrap();
-        let prev_resp = serve_ui_request(&registry, &prev_req);
+        let prev_resp = serve_ui_request(&registry, "en", &prev_req);
         assert_eq!(prev_resp.status(), StatusCode::OK);
         assert_eq!(
             prev_resp.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -762,7 +923,7 @@ mod tests {
             .uri("https://frameui.localhost/preview/thumb_test?mode=thumb&v=1_1")
             .body(Vec::new())
             .unwrap();
-        let thumb_resp = serve_ui_request(&registry, &thumb_req);
+        let thumb_resp = serve_ui_request(&registry, "en", &thumb_req);
         assert_eq!(thumb_resp.status(), StatusCode::OK);
         assert_eq!(
             thumb_resp.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -790,7 +951,7 @@ mod tests {
             .body(Vec::new())
             .unwrap();
         assert_eq!(
-            serve_ui_request(&registry, &bad_vid_req).status(),
+            serve_ui_request(&registry, "en", &bad_vid_req).status(),
             StatusCode::NOT_FOUND
         );
 
@@ -799,14 +960,15 @@ mod tests {
 
     #[test]
     fn extracts_jpeg_cover_from_local_mp4_when_available() {
-        let sample = Path::new(
-            r"C:\Program Files (x86)\Steam\steamapps\workshop\content\431960\3588784839\Miyabi Stealing Melon (online-video-cutter.com) (1).mp4",
-        );
+        let Some(sample_str) = std::env::var_os("FRAME_TEST_VIDEO") else {
+            return;
+        };
+        let sample = PathBuf::from(sample_str);
         if !sample.is_file() {
             return;
         }
-        let jpeg = build_static_thumbnail_jpeg(sample)
-            .expect("native Windows video cover extraction should succeed for local MP4");
+        let jpeg = build_static_thumbnail_jpeg(&sample)
+            .unwrap_or_else(|| panic!("video cover extraction failed for {}", sample.display()));
         assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
         assert!(jpeg.len() > 2048);
     }

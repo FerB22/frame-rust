@@ -56,7 +56,11 @@ const fn default_playback_speed() -> f32 {
     1.0
 }
 
-/// Per-wallpaper display alignment and playback speed override.
+const fn default_one() -> f32 {
+    1.0
+}
+
+/// Per-wallpaper display alignment, playback speed, and color/tone adjustment overrides (#11).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WallpaperDisplayOverride {
     /// Aspect-ratio framing mode (`"cover"`, `"contain"`, `"stretch"`, `"center"`).
@@ -65,6 +69,21 @@ pub struct WallpaperDisplayOverride {
     /// Playback / animation speed multiplier (`0.25..=2.0`, default `1.0`).
     #[serde(default = "default_playback_speed")]
     pub playback_speed: f32,
+    /// Color saturation multiplier (`0.0..=2.0`, default `1.0`; `0.0` = grayscale).
+    #[serde(default = "default_one")]
+    pub saturation: f32,
+    /// Hue rotation in degrees (`-180.0..=180.0`, default `0.0`).
+    #[serde(default)]
+    pub hue: f32,
+    /// Brightness multiplier (`0.0..=2.0`, default `1.0`).
+    #[serde(default = "default_one")]
+    pub brightness: f32,
+    /// Contrast multiplier (`0.0..=2.0`, default `1.0`).
+    #[serde(default = "default_one")]
+    pub contrast: f32,
+    /// Gamma exponent (`0.25..=2.5`, default `1.0`; higher values brighten midtones).
+    #[serde(default = "default_one")]
+    pub gamma: f32,
 }
 
 impl Default for WallpaperDisplayOverride {
@@ -72,7 +91,104 @@ impl Default for WallpaperDisplayOverride {
         Self {
             alignment: default_alignment(),
             playback_speed: default_playback_speed(),
+            saturation: 1.0,
+            hue: 0.0,
+            brightness: 1.0,
+            contrast: 1.0,
+            gamma: 1.0,
         }
+    }
+}
+
+impl WallpaperDisplayOverride {
+    /// Clamps all numeric fields to safe ranges and normalizes `alignment`.
+    pub fn sanitize(&mut self) {
+        self.alignment = normalize_alignment(&self.alignment);
+        self.playback_speed = clamp_finite(self.playback_speed, 0.25, 2.0, 1.0);
+        self.saturation = clamp_finite(self.saturation, 0.0, 2.0, 1.0);
+        self.hue = clamp_finite(self.hue, -180.0, 180.0, 0.0);
+        self.brightness = clamp_finite(self.brightness, 0.0, 2.0, 1.0);
+        self.contrast = clamp_finite(self.contrast, 0.0, 2.0, 1.0);
+        self.gamma = clamp_finite(self.gamma, 0.25, 2.5, 1.0);
+    }
+
+    /// Returns `true` when any color or tone adjustment differs from neutral identity.
+    #[must_use]
+    pub fn has_color_adjustments(&self) -> bool {
+        (self.saturation - 1.0).abs() > 1e-3
+            || self.hue.abs() > 0.1
+            || (self.brightness - 1.0).abs() > 1e-3
+            || (self.contrast - 1.0).abs() > 1e-3
+            || (self.gamma - 1.0).abs() > 1e-3
+    }
+
+    /// Builds a hardware-accelerated CSS `filter` string for Web/Media wallpapers when
+    /// any color/tone adjustment is active, or `None` when neutral.
+    #[must_use]
+    pub fn to_css_filter(&self) -> Option<String> {
+        if !self.has_color_adjustments() {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::with_capacity(5);
+        // CSS has no direct `gamma()` primitive; fold midtone gamma gently into brightness/contrast
+        // approximation while keeping exact CSS `brightness`/`contrast`/`saturate`/`hue-rotate`.
+        let eff_brightness = (self.brightness * self.gamma.powf(0.45)).clamp(0.0, 3.0);
+        if (eff_brightness - 1.0).abs() > 1e-3 {
+            parts.push(format!("brightness({eff_brightness:.3})"));
+        }
+        if (self.contrast - 1.0).abs() > 1e-3 {
+            parts.push(format!("contrast({:.3})", self.contrast.clamp(0.0, 2.0)));
+        }
+        if (self.saturation - 1.0).abs() > 1e-3 {
+            parts.push(format!("saturate({:.3})", self.saturation.clamp(0.0, 2.0)));
+        }
+        if self.hue.abs() > 0.1 {
+            parts.push(format!(
+                "hue-rotate({:.1}deg)",
+                self.hue.clamp(-180.0, 180.0)
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+fn clamp_finite(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+/// Sentinel `MonitorPlaylistConfig::playlist_id` value disabling playlist rotation on a display.
+pub const MONITOR_PLAYLIST_OFF: &str = "__off__";
+/// Sentinel `MonitorPlaylistConfig::playlist_id` value forcing All Wallpapers (or Favorites) on a display.
+pub const MONITOR_PLAYLIST_ALL: &str = "__all__";
+
+/// Optional per-display playlist and auto-cycle interval override (#78).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MonitorPlaylistConfig {
+    /// Specific rotation source for this display:
+    /// - `None`: inherit global `active_playlist_id` (or All/Favorites fallback)
+    /// - `Some("__all__")`: rotate from All Wallpapers (or Favorites fallback)
+    /// - `Some("__off__")`: disable rotation for this display
+    /// - `Some("<playlist_id>")`: rotate strictly from that named playlist
+    #[serde(alias = "playlist_id")]
+    pub playlist_id: Option<String>,
+    /// Optional per-display auto-cycle interval in minutes:
+    /// - `None`: inherit global `playlist_interval_minutes`
+    /// - `Some(0)`: disable automatic rotation for this display
+    /// - `Some(1..=1440)`: rotate this display independently every N minutes
+    #[serde(alias = "interval_minutes")]
+    pub interval_minutes: Option<u32>,
+}
+
+impl MonitorPlaylistConfig {
+    /// Returns `true` when both playlist and interval inherit global settings.
+    #[must_use]
+    pub fn is_inherit_all(&self) -> bool {
+        self.playlist_id.is_none() && self.interval_minutes.is_none()
     }
 }
 
@@ -98,12 +214,102 @@ pub struct MonitorWallpaperAssignment {
     pub property_overrides: BTreeMap<String, Value>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_music_source_filter() -> String {
+    "all".to_string()
+}
+
+fn default_music_visualizer_style() -> String {
+    "bars".to_string()
+}
+
+fn default_music_backdrop_style() -> String {
+    "blur".to_string()
+}
+
+/// Persistent preferences for the built-in native `wgpu` Now Playing / Music wallpaper.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MusicWallpaperConfig {
+    /// OS media session filter: `"all"`, `"spotify"`, or `"apple_music"`.
+    #[serde(default = "default_music_source_filter")]
+    pub source_filter: String,
+    /// Enable live WASAPI loopback FFT audio visualizer (`false` stops audio capture completely).
+    #[serde(default = "default_true")]
+    pub visualizer_enabled: bool,
+    /// Audio visualizer style: `"bars"`, `"mirror"`, or `"wave"`.
+    #[serde(default = "default_music_visualizer_style")]
+    pub visualizer_style: String,
+    /// Backdrop rendering style: `"blur"`, `"gradient"`, or `"minimal"`.
+    #[serde(default = "default_music_backdrop_style")]
+    pub backdrop_style: String,
+    /// Render the framed SMTC album cover card (or procedural disc emblem when absent).
+    #[serde(default = "default_true")]
+    pub show_album_art: bool,
+    /// Render track title, artist, and source badge.
+    #[serde(default = "default_true")]
+    pub show_track_info: bool,
+    /// Render timeline progress bar and timestamps.
+    #[serde(default = "default_true")]
+    pub show_progress: bool,
+    /// Ignore web browser sessions (e.g. Brave / Chrome YouTube) when `source_filter == "all"`.
+    #[serde(default)]
+    pub exclude_browsers: bool,
+    /// Render clickable Prev / Play-Pause / Next transport buttons on the desktop.
+    #[serde(default = "default_true")]
+    pub show_controls: bool,
+}
+
+impl Default for MusicWallpaperConfig {
+    fn default() -> Self {
+        Self {
+            source_filter: default_music_source_filter(),
+            visualizer_enabled: true,
+            visualizer_style: default_music_visualizer_style(),
+            backdrop_style: default_music_backdrop_style(),
+            show_album_art: true,
+            show_track_info: true,
+            show_progress: true,
+            exclude_browsers: false,
+            show_controls: true,
+        }
+    }
+}
+
+impl MusicWallpaperConfig {
+    /// Normalizes string fields to supported canonical identifiers.
+    pub fn sanitize(&mut self) {
+        self.source_filter = match self.source_filter.trim().to_ascii_lowercase().as_str() {
+            "spotify" => "spotify".to_string(),
+            "apple_music" | "apple-music" | "applemusic" | "apple" | "itunes" => {
+                "apple_music".to_string()
+            }
+            _ => "all".to_string(),
+        };
+        self.visualizer_style = match self.visualizer_style.trim().to_ascii_lowercase().as_str() {
+            "mirror" | "mirrored" => "mirror".to_string(),
+            "wave" | "waveform" => "wave".to_string(),
+            _ => "bars".to_string(),
+        };
+        self.backdrop_style = match self.backdrop_style.trim().to_ascii_lowercase().as_str() {
+            "gradient" | "mesh" => "gradient".to_string(),
+            "minimal" | "dark" => "minimal".to_string(),
+            _ => "blur".to_string(),
+        };
+    }
+}
+
 /// Top-level persistent `frame-rust` configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
     /// Schema version for forward migrations.
     pub version: u32,
+    /// UI language code (`"auto"` on first launch, then `"en"`, `"zh-CN"`, or `"tr"`).
+    pub language: String,
     /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
     pub quality_preset: String,
     /// Target live wallpaper framerate (`1..=240`, default `30`).
@@ -132,6 +338,10 @@ pub struct AppSettings {
     pub pause_on_battery_saver: bool,
     /// Pause whenever running on laptop battery power (`ACLineStatus == 0`), even without Battery Saver.
     pub pause_on_battery: bool,
+    /// Unload scene GPU resources (`wgpu` textures, render targets, swapchain) after 2s of pause
+    /// to return VRAM to idle for fullscreen games ("Stop (free memory)" mode, issue #27).
+    #[serde(default)]
+    pub pause_free_memory: bool,
     /// Automatically mute wallpaper audio whenever another application is actively playing sound.
     pub mute_on_other_audio: bool,
     /// Multi-monitor layout mode (`"per_monitor"`, `"clone"`, or `"span"`).
@@ -150,6 +360,14 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     /// Launch `frame-ui --minimized` automatically when signing into Windows (default `false`).
     pub start_with_windows: bool,
+    /// Match the static Windows desktop wallpaper to a still of the active live wallpaper
+    /// (per-monitor via `IDesktopWallpaper`, restoring the original when disabled; default `false`).
+    #[serde(default)]
+    pub sync_windows_wallpaper: bool,
+    /// Match the Windows lock screen image to a still of the active live wallpaper
+    /// (via `Windows.System.UserProfile.LockScreen`, restoring the original when disabled; default `false`).
+    #[serde(default)]
+    pub sync_windows_lockscreen: bool,
     /// Automatically check GitHub Releases for newer `frame-rust` versions on startup (default `true`).
     pub check_for_updates: bool,
     /// Whether the user has completed or skipped the first-run setup wizard.
@@ -165,6 +383,9 @@ pub struct AppSettings {
     /// Favorite wallpaper normalized keys (`normalize_wallpaper_key`).
     #[serde(default)]
     pub favorites: Vec<String>,
+    /// Normalized keys (`normalize_wallpaper_key`) of library wallpapers hidden by the user (#77).
+    #[serde(default)]
+    pub hidden_wallpapers: Vec<String>,
     /// Optional manual override for Wallpaper Engine's `assets/` directory.
     pub we_assets_override: Option<PathBuf>,
     /// Additional user wallpaper folders scanned alongside Steam Workshop.
@@ -193,12 +414,19 @@ pub struct AppSettings {
     /// Currently selected named playlist ID used for rotation and Next Wallpaper (if any).
     #[serde(default)]
     pub active_playlist_id: Option<String>,
+    /// Optional per-display playlist and interval overrides keyed by display device name (#78).
+    #[serde(default)]
+    pub monitor_playlists: BTreeMap<String, MonitorPlaylistConfig>,
+    /// Persistent toggles for the built-in Now Playing / Music wallpaper mode.
+    #[serde(default)]
+    pub music: MusicWallpaperConfig,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             version: SETTINGS_SCHEMA_VERSION,
+            language: "auto".to_string(),
             quality_preset: "high".to_string(),
             target_fps: 30,
             render_scale_percent: 100,
@@ -213,6 +441,7 @@ impl Default for AppSettings {
             pause_on_maximized: true,
             pause_on_battery_saver: true,
             pause_on_battery: false,
+            pause_free_memory: false,
             mute_on_other_audio: false,
             display_mode: "per_monitor".to_string(),
             default_monitor: "default".to_string(),
@@ -221,6 +450,8 @@ impl Default for AppSettings {
             high_perf_gpu: false,
             close_to_tray: true,
             start_with_windows: false,
+            sync_windows_wallpaper: true,
+            sync_windows_lockscreen: false,
             check_for_updates: true,
             onboarding_completed: false,
             workshop_notice_dismissed: false,
@@ -228,6 +459,7 @@ impl Default for AppSettings {
             playlist_favorites_only: false,
             playlist_shuffle: true,
             favorites: Vec::new(),
+            hidden_wallpapers: Vec::new(),
             we_assets_override: None,
             extra_library_dirs: Vec::new(),
             imported_wallpapers: Vec::new(),
@@ -237,13 +469,16 @@ impl Default for AppSettings {
             wallpaper_display: BTreeMap::new(),
             playlists: Vec::new(),
             active_playlist_id: None,
+            monitor_playlists: BTreeMap::new(),
+            music: MusicWallpaperConfig::default(),
         }
     }
 }
 
 impl AppSettings {
-    /// Returns the default per-user Windows config path (`%APPDATA%\frame-rust\settings.json`).
+    /// Returns the default per-user configuration path.
     #[must_use]
+    #[cfg(not(target_os = "linux"))]
     pub fn default_path() -> PathBuf {
         if let Ok(appdata) = std::env::var("APPDATA")
             && !appdata.trim().is_empty()
@@ -253,6 +488,14 @@ impl AppSettings {
                 .join("settings.json");
         }
         PathBuf::from("frame-rust-settings.json")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn default_path() -> PathBuf {
+        crate::linux_paths::config_home()
+            .map(|p| p.join("frame-rust/settings.json"))
+            .unwrap_or_else(|| PathBuf::from("frame-rust-settings.json"))
     }
 
     /// Loads settings from `path`, returning [`Self::default`] if the file does not exist yet.
@@ -438,7 +681,7 @@ impl AppSettings {
     }
 
     /// Saves per-wallpaper alignment (`"cover"|"contain"|"stretch"|"center"`) and playback speed
-    /// (`0.25..=2.0`) override.
+    /// (`0.25..=2.0`) override while preserving any saved color/tone adjustments.
     pub fn set_display_override_for_path(
         &mut self,
         wallpaper_path: &Path,
@@ -446,19 +689,26 @@ impl AppSettings {
         playback_speed: f32,
     ) {
         let key = normalize_wallpaper_key(wallpaper_path);
-        let norm_align = normalize_alignment(alignment);
-        let clamped_speed = if playback_speed.is_finite() {
-            playback_speed.clamp(0.25, 2.0)
-        } else {
-            1.0
-        };
-        self.wallpaper_display.insert(
-            key,
-            WallpaperDisplayOverride {
-                alignment: norm_align,
-                playback_speed: clamped_speed,
-            },
-        );
+        let mut entry = self
+            .wallpaper_display
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        entry.alignment = alignment.to_string();
+        entry.playback_speed = playback_speed;
+        entry.sanitize();
+        self.wallpaper_display.insert(key, entry);
+    }
+
+    /// Saves the complete per-wallpaper display & color/tone override.
+    pub fn set_full_display_override_for_path(
+        &mut self,
+        wallpaper_path: &Path,
+        mut override_val: WallpaperDisplayOverride,
+    ) {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        override_val.sanitize();
+        self.wallpaper_display.insert(key, override_val);
     }
 
     /// Toggles `wallpaper_path` in the persistent favorites list and returns the new favorite state.
@@ -480,8 +730,71 @@ impl AppSettings {
         self.favorites.iter().any(|k| k == &key)
     }
 
+    /// Returns `true` if `wallpaper_path` is hidden from the library by the user.
+    #[must_use]
+    pub fn is_hidden(&self, wallpaper_path: &Path) -> bool {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        self.hidden_wallpapers.iter().any(|k| k == &key)
+    }
+
+    /// Hides `wallpaper_path` from the library view (deduplicated). Returns `true` if newly hidden.
+    pub fn hide_wallpaper(&mut self, wallpaper_path: &Path) -> bool {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        if key.is_empty() || self.hidden_wallpapers.iter().any(|k| k == &key) {
+            return false;
+        }
+        self.hidden_wallpapers.push(key);
+        true
+    }
+
+    /// Unhides `wallpaper_path` if present in `hidden_wallpapers`.
+    pub fn unhide_wallpaper(&mut self, wallpaper_path: &Path) -> bool {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        let before = self.hidden_wallpapers.len();
+        self.hidden_wallpapers.retain(|k| k != &key);
+        self.hidden_wallpapers.len() != before
+    }
+
+    /// Restores all user-hidden wallpapers and returns how many were restored.
+    pub fn clear_hidden_wallpapers(&mut self) -> usize {
+        let count = self.hidden_wallpapers.len();
+        self.hidden_wallpapers.clear();
+        count
+    }
+
+    /// Sets or clears a per-display playlist and interval override (#78).
+    pub fn set_monitor_playlist(
+        &mut self,
+        monitor_key: impl Into<String>,
+        mut config: MonitorPlaylistConfig,
+    ) {
+        let key = monitor_key.into();
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            return;
+        }
+        config.playlist_id = config
+            .playlist_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref pid) = config.playlist_id
+            && pid != MONITOR_PLAYLIST_OFF
+            && pid != MONITOR_PLAYLIST_ALL
+            && !self.playlists.iter().any(|p| &p.id == pid)
+        {
+            config.playlist_id = None;
+        }
+        config.interval_minutes = config.interval_minutes.map(|m| m.min(1440));
+        if config.is_inherit_all() {
+            self.monitor_playlists.remove(&key);
+        } else {
+            self.monitor_playlists.insert(key, config);
+        }
+    }
+
     /// Adds a standalone external wallpaper file or folder to `imported_wallpapers` (deduplicated).
     pub fn add_imported_wallpaper(&mut self, path: PathBuf) -> bool {
+        self.unhide_wallpaper(&path);
         let key = normalize_wallpaper_key(&path);
         if self
             .imported_wallpapers
@@ -505,6 +818,13 @@ impl AppSettings {
 
     /// Clamps numeric fields and normalizes quality/shadow strings into valid ranges.
     pub fn sanitize(&mut self) {
+        let language = self.language.trim().to_ascii_lowercase();
+        self.language = match language.as_str() {
+            "auto" => "auto".to_string(),
+            "zh-cn" | "zh_cn" | "zh" | "zh-hans" => "zh-CN".to_string(),
+            "tr" | "tr-tr" | "tr_tr" => "tr".to_string(),
+            _ => "en".to_string(),
+        };
         self.target_fps = self.target_fps.clamp(1, 240);
         self.render_scale_percent = self.render_scale_percent.clamp(50, 100);
         self.particle_density_percent = self.particle_density_percent.clamp(25, 100);
@@ -530,12 +850,7 @@ impl AppSettings {
             _ => "per_monitor".to_string(),
         };
         for ov in self.wallpaper_display.values_mut() {
-            ov.alignment = normalize_alignment(&ov.alignment);
-            ov.playback_speed = if ov.playback_speed.is_finite() {
-                ov.playback_speed.clamp(0.25, 2.0)
-            } else {
-                1.0
-            };
+            ov.sanitize();
         }
         let mut seen_exes = std::collections::HashSet::new();
         let mut clean_rules = Vec::with_capacity(self.app_rules.len());
@@ -556,11 +871,11 @@ impl AppSettings {
             pl.name = pl.name.trim().to_string();
             let mut seen = std::collections::HashSet::new();
             pl.items.retain(|k| {
-                let norm = k.trim().replace('\\', "/").to_ascii_lowercase();
+                let norm = normalize_playlist_item(k);
                 !norm.is_empty() && seen.insert(norm)
             });
             for k in &mut pl.items {
-                *k = k.trim().replace('\\', "/").to_ascii_lowercase();
+                *k = normalize_playlist_item(k);
             }
         }
         if let Some(ref active_id) = self.active_playlist_id
@@ -568,6 +883,35 @@ impl AppSettings {
         {
             self.active_playlist_id = None;
         }
+        let mut seen_hidden = std::collections::HashSet::new();
+        let mut clean_hidden = Vec::with_capacity(self.hidden_wallpapers.len());
+        for raw in self.hidden_wallpapers.drain(..) {
+            let norm = normalize_playlist_item(&raw);
+            if !norm.is_empty() && seen_hidden.insert(norm.clone()) {
+                clean_hidden.push(norm);
+            }
+        }
+        self.hidden_wallpapers = clean_hidden;
+        let valid_playlist_ids: std::collections::HashSet<String> =
+            self.playlists.iter().map(|p| p.id.clone()).collect();
+        self.monitor_playlists.retain(|mon, cfg| {
+            if mon.trim().is_empty() {
+                return false;
+            }
+            cfg.playlist_id = cfg
+                .playlist_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter(|s| {
+                    *s == MONITOR_PLAYLIST_OFF
+                        || *s == MONITOR_PLAYLIST_ALL
+                        || valid_playlist_ids.contains(*s)
+                })
+                .map(ToString::to_string);
+            cfg.interval_minutes = cfg.interval_minutes.map(|m| m.min(1440));
+            !cfg.is_inherit_all()
+        });
         let dm = self.default_monitor.trim().to_string();
         self.default_monitor = if dm.is_empty() {
             "default".to_string()
@@ -577,6 +921,7 @@ impl AppSettings {
         if self.version == 0 {
             self.version = SETTINGS_SCHEMA_VERSION;
         }
+        self.music.sanitize();
     }
 }
 
@@ -610,17 +955,71 @@ fn normalize_exe_name(raw: &str) -> String {
     }
 }
 
-/// Normalizes a filesystem path into a case-insensitive forward-slash lookup key.
+fn normalize_playlist_item(path: &str) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        normalize_wallpaper_key(Path::new(path))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        path.trim().replace('\\', "/").to_ascii_lowercase()
+    }
+}
+
+/// Normalizes a filesystem path into a lookup key, preserving native path casing on Linux.
 #[must_use]
 pub fn normalize_wallpaper_key(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let trimmed = raw.trim().trim_end_matches(['\\', '/']).replace('\\', "/");
-    trimmed.to_ascii_lowercase()
+    #[cfg(target_os = "linux")]
+    {
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() && raw.starts_with('/') {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let trimmed = raw.trim().trim_end_matches(['\\', '/']).replace('\\', "/");
+        trimmed.to_ascii_lowercase()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preserves_linux_wallpaper_path_identity() {
+        let mut cfg = AppSettings::default();
+        let upper = Path::new("/Wallpapers/Cat");
+        let lower = Path::new("/Wallpapers/cat");
+        cfg.set_audio_override_for_path(upper, true, Some(25));
+        cfg.set_audio_override_for_path(lower, false, Some(75));
+        assert_eq!(cfg.effective_audio_for_path(upper), (25, true));
+        assert_eq!(cfg.effective_audio_for_path(lower), (75, false));
+        assert_eq!(
+            normalize_wallpaper_key(Path::new("/Wallpapers/ A\\B /")),
+            "/Wallpapers/ A\\B "
+        );
+        assert_eq!(normalize_wallpaper_key(Path::new("/")), "/");
+        cfg.playlists.push(NamedPlaylist {
+            id: "test".into(),
+            name: "Test".into(),
+            items: vec![
+                "/Wallpapers/Cat".into(),
+                "/Wallpapers/cat".into(),
+                "/Wallpapers/Cat".into(),
+            ],
+        });
+        cfg.sanitize();
+        assert_eq!(
+            cfg.playlists[0].items,
+            vec!["/Wallpapers/Cat", "/Wallpapers/cat"]
+        );
+    }
 
     #[test]
     fn round_trips_settings_atomically_and_clamps_invalid_values() {
@@ -725,12 +1124,125 @@ mod tests {
         let disp = cfg.display_override_for_path(wp);
         assert_eq!(disp.alignment, "contain");
         assert!((disp.playback_speed - 2.0).abs() < 1e-5);
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(cfg.playlists[0].items, vec!["c:/wp/a", "c:/wp/b"]);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            cfg.playlists[0].items,
+            vec![r"C:\WP\A", "c:/wp/a", "c:/wp/b"]
+        );
         assert!(cfg.active_playlist_id.is_none());
 
         cfg.set_display_override_for_path(wp, "cover", 1.0);
         let explicit = cfg.explicit_display_override_for_path(wp).unwrap();
         assert_eq!(explicit.alignment, "cover");
         assert!((explicit.playback_speed - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn old_settings_without_language_use_system_default_and_zh_cn_persists() {
+        let legacy: AppSettings = serde_json::from_str(r#"{"target_fps": 45}"#).unwrap();
+        assert_eq!(legacy.language, "auto");
+
+        let mut cfg = AppSettings {
+            language: "zh-cn".to_string(),
+            ..AppSettings::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.language, "zh-CN");
+        let roundtrip: AppSettings = serde_json::from_str(&cfg.to_pretty_json().unwrap()).unwrap();
+        assert_eq!(roundtrip.language, "zh-CN");
+
+        let mut tr_cfg = AppSettings {
+            language: "tr-TR".to_string(),
+            ..AppSettings::default()
+        };
+        tr_cfg.sanitize();
+        assert_eq!(tr_cfg.language, "tr");
+        let tr_roundtrip: AppSettings =
+            serde_json::from_str(&tr_cfg.to_pretty_json().unwrap()).unwrap();
+        assert_eq!(tr_roundtrip.language, "tr");
+
+        let mut invalid = AppSettings {
+            language: "français".to_string(),
+            ..AppSettings::default()
+        };
+        invalid.sanitize();
+        assert_eq!(invalid.language, "en");
+    }
+
+    #[test]
+    fn music_config_defaults_backward_compat_and_sanitizes() {
+        let legacy: AppSettings = serde_json::from_str(r#"{"target_fps": 30}"#).unwrap();
+        assert_eq!(legacy.music, MusicWallpaperConfig::default());
+        assert_eq!(legacy.music.source_filter, "all");
+        assert!(legacy.music.visualizer_enabled);
+
+        let mut cfg = AppSettings {
+            music: MusicWallpaperConfig {
+                source_filter: "apple-music".to_string(),
+                visualizer_enabled: false,
+                visualizer_style: "WAVEFORM".to_string(),
+                backdrop_style: "unknown".to_string(),
+                show_album_art: true,
+                show_track_info: false,
+                show_progress: true,
+                exclude_browsers: true,
+                show_controls: false,
+            },
+            ..AppSettings::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.music.source_filter, "apple_music");
+        assert!(!cfg.music.visualizer_enabled);
+        assert_eq!(cfg.music.visualizer_style, "wave");
+        assert_eq!(cfg.music.backdrop_style, "blur");
+    }
+
+    #[test]
+    fn hidden_wallpapers_and_monitor_playlists_roundtrip_and_sanitize() {
+        let mut cfg = AppSettings::default();
+        cfg.playlists.push(NamedPlaylist {
+            id: "pl-chill".into(),
+            name: "Chill".into(),
+            items: vec!["c:/wallpapers/a".into()],
+        });
+        assert!(cfg.hide_wallpaper(Path::new(r"C:\Wallpapers\Extra.mp4")));
+        assert!(!cfg.hide_wallpaper(Path::new("c:/wallpapers/extra.mp4")));
+        assert!(cfg.is_hidden(Path::new(r"C:\Wallpapers\Extra.mp4")));
+
+        cfg.set_monitor_playlist(
+            r"\\.\DISPLAY1",
+            MonitorPlaylistConfig {
+                playlist_id: Some("pl-chill".into()),
+                interval_minutes: Some(9999),
+            },
+        );
+        cfg.set_monitor_playlist(
+            r"\\.\DISPLAY2",
+            MonitorPlaylistConfig {
+                playlist_id: Some("deleted-playlist".into()),
+                interval_minutes: None,
+            },
+        );
+        cfg.sanitize();
+        assert_eq!(
+            cfg.monitor_playlists[r"\\.\DISPLAY1"].interval_minutes,
+            Some(1440)
+        );
+        assert!(!cfg.monitor_playlists.contains_key(r"\\.\DISPLAY2"));
+
+        let json = cfg.to_pretty_json().unwrap();
+        let back: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.hidden_wallpapers.len(), 1);
+        assert_eq!(
+            back.monitor_playlists[r"\\.\DISPLAY1"]
+                .playlist_id
+                .as_deref(),
+            Some("pl-chill")
+        );
+
+        assert_eq!(cfg.clear_hidden_wallpapers(), 1);
+        assert!(!cfg.is_hidden(Path::new(r"C:\Wallpapers\Extra.mp4")));
     }
 }

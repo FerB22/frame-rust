@@ -9,11 +9,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-ctrlc = "3.5.4"
 frame-audio = { path = "../audio" }
-frame-desktop-host = { path = "../desktop-host" }
 frame-pkg = { path = "../pkg" }
 frame-render = { path = "../render" }
 frame-scene = { path = "../scene" }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+frame-desktop-host = { path = "../desktop-host" }
+ctrlc = "3.5.4"
 frame-video = { path = "../video" }
+
+[target.'cfg(windows)'.dependencies]
 frame-web = { path = "../web" }
+serde_json = "1.0.157"

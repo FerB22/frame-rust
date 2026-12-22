@@ -5,16 +5,22 @@
 //! Scene, Video, Web, or Application wallpapers on each display simultaneously with 100%
 //! crash isolation and zero leaked processes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader};
 use std::mem::size_of;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use frame_scene::AppSettings;
+use frame_scene::{AppSettings, StreamTelemetry};
 use serde::Serialize;
+
+use crate::i18n::{tr_fmt, tr_or};
+use crate::static_wallpaper::StaticWallpaperSyncer;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -44,6 +50,12 @@ pub struct SupervisorStatus {
     pub pid: Option<u32>,
     /// Total live Working Set RAM across all running wallpaper workers in MiB.
     pub memory_mb: Option<f32>,
+    /// `true` when any active worker is running the built-in Now Playing / Music wallpaper.
+    pub music_active: bool,
+    /// Live network & playback telemetry from the active stream worker (if streaming).
+    pub stream_telemetry: Option<StreamTelemetry>,
+    /// Total stream bytes downloaded across the entire `frame-rust` app session.
+    pub session_network_bytes: u64,
     /// Whether playback is manually paused.
     pub paused: bool,
     /// Whether global audio is muted.
@@ -52,11 +64,14 @@ pub struct SupervisorStatus {
     pub last_error: Option<String>,
 }
 
+type SharedTelemetry = Arc<Mutex<Option<StreamTelemetry>>>;
+
 struct WorkerSlot {
     monitor_key: String,
     wallpaper_path: PathBuf,
     title: String,
     child: Option<Child>,
+    telemetry: SharedTelemetry,
 }
 
 /// RAII Win32 manual-reset named event used to detect when a newly spawned wallpaper worker
@@ -96,11 +111,11 @@ struct RetiringWorker {
     started_at: Instant,
 }
 
-/// RAII Win32 Job Object ensuring all spawned wallpaper workers terminate on drop.
-struct OwnedJobObject(HANDLE);
+/// RAII Win32 Job Object ensuring all spawned child processes terminate on drop.
+pub(crate) struct OwnedJobObject(HANDLE);
 
 impl OwnedJobObject {
-    fn new_kill_on_close() -> Result<Self, String> {
+    pub(crate) fn new_kill_on_close() -> Result<Self, String> {
         // SAFETY: `CreateJobObjectW(None, None)` creates an anonymous Job Object handle.
         let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
             .map_err(|e| format!("CreateJobObjectW failed: {e}"))?;
@@ -125,7 +140,7 @@ impl OwnedJobObject {
         Ok(Self(handle))
     }
 
-    fn assign(&self, child: &Child) {
+    pub(crate) fn assign(&self, child: &Child) {
         let proc_handle = HANDLE(child.as_raw_handle());
         // SAFETY: Both handles are valid live Win32 kernel handles.
         unsafe {
@@ -151,9 +166,11 @@ pub struct WallpaperSupervisor {
     job: Option<OwnedJobObject>,
     workers: BTreeMap<String, WorkerSlot>,
     retiring: Vec<RetiringWorker>,
+    completed_network_bytes: u64,
     next_event_seq: u64,
     paused: bool,
     last_error: Option<String>,
+    static_syncer: StaticWallpaperSyncer,
 }
 
 impl WallpaperSupervisor {
@@ -167,9 +184,11 @@ impl WallpaperSupervisor {
             job,
             workers: BTreeMap::new(),
             retiring: Vec::new(),
+            completed_network_bytes: 0,
             next_event_seq: 1,
             paused: false,
             last_error: None,
+            static_syncer: StaticWallpaperSyncer::new(),
         }
     }
 
@@ -198,7 +217,7 @@ impl WallpaperSupervisor {
             wallpaper_path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("Wallpaper")
+                .unwrap_or_else(|| tr_or(&settings.language, "common.wallpaper", "Wallpaper"))
                 .to_string()
         });
 
@@ -208,24 +227,30 @@ impl WallpaperSupervisor {
         // Collect previously active children so they stay visible on the desktop while the
         // new worker initializes, then retire cleanly the instant frame 1 signals readiness.
         let mut old_children: Vec<Child> = Vec::new();
+        let mut flushed_bytes: u64 = 0;
         if key == "default" {
             for (_, mut slot) in std::mem::take(&mut self.workers) {
+                flushed_bytes = flushed_bytes.saturating_add(take_slot_bytes(&slot.telemetry));
                 if let Some(c) = slot.child.take() {
                     old_children.push(c);
                 }
             }
         } else {
-            if let Some(mut old_default) = self.workers.remove("default")
-                && let Some(c) = old_default.child.take()
-            {
-                old_children.push(c);
+            if let Some(mut old_default) = self.workers.remove("default") {
+                flushed_bytes =
+                    flushed_bytes.saturating_add(take_slot_bytes(&old_default.telemetry));
+                if let Some(c) = old_default.child.take() {
+                    old_children.push(c);
+                }
             }
-            if let Some(mut old_slot) = self.workers.remove(&key)
-                && let Some(c) = old_slot.child.take()
-            {
-                old_children.push(c);
+            if let Some(mut old_slot) = self.workers.remove(&key) {
+                flushed_bytes = flushed_bytes.saturating_add(take_slot_bytes(&old_slot.telemetry));
+                if let Some(c) = old_slot.child.take() {
+                    old_children.push(c);
+                }
             }
         }
+        self.completed_network_bytes = self.completed_network_bytes.saturating_add(flushed_bytes);
 
         // Only attach an overlap ready-event when there is at least one previous worker to retire.
         let (event_name, ready_event) = if old_children.is_empty() {
@@ -238,10 +263,10 @@ impl WallpaperSupervisor {
             (ev.as_ref().map(|_| name), ev)
         };
 
-        let child =
+        let (child, telemetry) =
             match self.spawn_worker_process(&key, &wallpaper_path, settings, event_name.as_deref())
             {
-                Ok(c) => c,
+                Ok(pair) => pair,
                 Err(err) => {
                     // New spawn failed immediately: tear down displaced workers cleanly.
                     for mut c in old_children {
@@ -252,8 +277,9 @@ impl WallpaperSupervisor {
                 }
             };
 
-        // Keep at most the latest displaced worker(s) overlapping; kill any older stale retiring ones.
-        self.terminate_retiring_children();
+        // Keep at most the latest displaced worker(s) overlapping on this display; kill any older
+        // stale retiring ones, but leave other displays' hand-offs running.
+        self.terminate_retiring_children(&key);
         if !old_children.is_empty() {
             let mut ready_opt = ready_event;
             let now = Instant::now();
@@ -267,6 +293,8 @@ impl WallpaperSupervisor {
             }
         }
 
+        let sync_key = key.clone();
+        let sync_path = wallpaper_path.clone();
         self.workers.insert(
             key.clone(),
             WorkerSlot {
@@ -274,9 +302,84 @@ impl WallpaperSupervisor {
                 wallpaper_path,
                 title: resolved_title,
                 child: Some(child),
+                telemetry,
             },
         );
+        if settings.sync_windows_wallpaper || settings.sync_windows_lockscreen {
+            let update_lockscreen = sync_key == "default"
+                || self.workers.len() == 1
+                || is_primary_monitor_key(&sync_key);
+            self.static_syncer.schedule_apply(
+                &sync_key,
+                sync_path,
+                self.worker_exe.clone(),
+                settings,
+                update_lockscreen,
+            );
+        }
         Ok(())
+    }
+
+    /// Synchronizes all currently active wallpapers to the static Windows desktop wallpaper
+    /// and/or lock screen (used when the user enables sync while wallpapers are already running).
+    pub fn sync_active_static_wallpapers(
+        &self,
+        settings: &AppSettings,
+        sync_desktop: bool,
+        sync_lockscreen: bool,
+    ) {
+        if !sync_desktop && !sync_lockscreen {
+            return;
+        }
+        let mut effective = settings.clone();
+        effective.sync_windows_wallpaper = sync_desktop;
+        effective.sync_windows_lockscreen = sync_lockscreen;
+
+        let mut lockscreen_scheduled = false;
+        let primary_key = primary_monitor_key();
+        for (mon_key, slot) in &self.workers {
+            let wants_lock = sync_lockscreen
+                && !lockscreen_scheduled
+                && (mon_key == "default"
+                    || self.workers.len() == 1
+                    || primary_key
+                        .as_deref()
+                        .is_some_and(|pk| pk.eq_ignore_ascii_case(mon_key)));
+            if wants_lock {
+                lockscreen_scheduled = true;
+            }
+            self.static_syncer.schedule_apply(
+                mon_key,
+                slot.wallpaper_path.clone(),
+                self.worker_exe.clone(),
+                &effective,
+                wants_lock,
+            );
+        }
+        // Fallback if none of the active per-monitor keys matched the primary display.
+        if sync_lockscreen
+            && !lockscreen_scheduled
+            && let Some((mon_key, slot)) = self.workers.iter().next()
+        {
+            effective.sync_windows_wallpaper = false;
+            self.static_syncer.schedule_apply(
+                mon_key,
+                slot.wallpaper_path.clone(),
+                self.worker_exe.clone(),
+                &effective,
+                true,
+            );
+        }
+    }
+
+    /// Restores the backed-up original Windows static desktop wallpaper asynchronously.
+    pub fn restore_static_desktop(&self) {
+        self.static_syncer.schedule_restore_desktop();
+    }
+
+    /// Restores the backed-up original Windows lock screen image asynchronously.
+    pub fn restore_static_lockscreen(&self) {
+        self.static_syncer.schedule_restore_lockscreen();
     }
 
     /// Launches a wallpaper across all displays (`"default"`).
@@ -311,9 +414,10 @@ impl WallpaperSupervisor {
             let keys: Vec<String> = self.workers.keys().cloned().collect();
             for key in keys {
                 let path = self.workers[&key].wallpaper_path.clone();
-                let child = self.spawn_worker_process(&key, &path, settings, None)?;
+                let (child, telemetry) = self.spawn_worker_process(&key, &path, settings, None)?;
                 if let Some(slot) = self.workers.get_mut(&key) {
                     slot.child = Some(child);
+                    slot.telemetry = telemetry;
                 }
             }
             Ok(())
@@ -322,26 +426,65 @@ impl WallpaperSupervisor {
 
     /// Stops a single per-monitor worker if active (used when rescoping the default display).
     pub fn stop_monitor(&mut self, monitor_key: &str) {
-        if let Some(mut slot) = self.workers.remove(monitor_key)
-            && let Some(mut child) = slot.child.take()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
+        self.terminate_retiring_children(monitor_key);
+        if let Some(mut slot) = self.workers.remove(monitor_key) {
+            self.completed_network_bytes = self
+                .completed_network_bytes
+                .saturating_add(take_slot_bytes(&slot.telemetry));
+            if let Some(mut child) = slot.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 
     /// Restarts all active wallpaper workers using zero-gap overlap hotswap so updated
     /// properties or settings take effect with zero desktop flash.
     pub fn reload(&mut self, settings: &AppSettings) -> Result<(), String> {
+        self.reload_matching(|_| true, settings)
+    }
+
+    /// Restarts only active workers whose wallpaper path matches `predicate`.
+    pub fn reload_matching<F>(&mut self, predicate: F, settings: &AppSettings) -> Result<(), String>
+    where
+        F: Fn(&Path) -> bool,
+    {
         if self.workers.is_empty() || self.paused {
             return Ok(());
         }
         let targets: Vec<(String, PathBuf, String)> = self
             .workers
             .iter()
+            .filter(|(_, s)| predicate(&s.wallpaper_path))
             .map(|(k, s)| (k.clone(), s.wallpaper_path.clone(), s.title.clone()))
             .collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
         self.last_error = None;
+        for (key, path, title) in targets {
+            self.apply_on_monitor(&key, path, Some(title), settings)?;
+        }
+        Ok(())
+    }
+
+    /// Restarts only the workers showing `normalized_key`, leaving other monitors untouched.
+    pub fn reload_wallpaper(
+        &mut self,
+        normalized_key: &str,
+        settings: &AppSettings,
+    ) -> Result<(), String> {
+        if self.paused {
+            return Ok(());
+        }
+        let targets: Vec<(String, PathBuf, String)> = self
+            .workers
+            .iter()
+            .filter(|(_, s)| {
+                frame_scene::normalize_wallpaper_key(&s.wallpaper_path) == normalized_key
+            })
+            .map(|(k, s)| (k.clone(), s.wallpaper_path.clone(), s.title.clone()))
+            .collect();
         for (key, path, title) in targets {
             self.apply_on_monitor(&key, path, Some(title), settings)?;
         }
@@ -371,6 +514,14 @@ impl WallpaperSupervisor {
         self.paused
     }
 
+    /// Returns `true` while an active worker has reported live streaming telemetry.
+    #[must_use]
+    pub fn has_stream_telemetry(&self) -> bool {
+        self.workers
+            .values()
+            .any(|s| s.child.is_some() && s.telemetry.lock().ok().is_some_and(|g| g.is_some()))
+    }
+
     /// Returns `true` while an overlap-hotswap transition still has a previous worker waiting to retire.
     #[must_use]
     pub fn has_retiring(&self) -> bool {
@@ -388,6 +539,9 @@ impl WallpaperSupervisor {
             match child.try_wait() {
                 Ok(Some(exit)) => {
                     slot.child = None;
+                    self.completed_network_bytes = self
+                        .completed_network_bytes
+                        .saturating_add(take_slot_bytes(&slot.telemetry));
                     if !exit.success() {
                         let detail = read_last_worker_error_line();
                         let msg = detail.unwrap_or_else(|| {
@@ -418,11 +572,17 @@ impl WallpaperSupervisor {
         if self.retiring.is_empty() {
             return;
         }
-        let any_signaled = self.retiring.iter().any(|r| {
-            r.ready_event
-                .as_ref()
-                .is_some_and(OwnedNamedEvent::is_signaled)
-        });
+        // Only one worker displaced by a replacement holds its ready event, so match by display key.
+        let ready_keys: BTreeSet<String> = self
+            .retiring
+            .iter()
+            .filter(|r| {
+                r.ready_event
+                    .as_ref()
+                    .is_some_and(OwnedNamedEvent::is_signaled)
+            })
+            .map(|r| r.monitor_key.clone())
+            .collect();
         let mut idx = 0;
         while idx < self.retiring.len() {
             let r = &mut self.retiring[idx];
@@ -432,7 +592,8 @@ impl WallpaperSupervisor {
                 .is_none_or(|s| s.child.is_none());
             let timed_out = r.started_at.elapsed() >= RETIRING_WORKER_MAX_WAIT;
             let already_exited = matches!(r.child.try_wait(), Ok(Some(_)) | Err(_));
-            if already_exited || any_signaled || replacement_gone || timed_out {
+            let ready = ready_keys.contains(&r.monitor_key);
+            if already_exited || ready || replacement_gone || timed_out {
                 let mut retired = self.retiring.swap_remove(idx);
                 if !already_exited {
                     let _ = retired.child.kill();
@@ -494,10 +655,22 @@ impl WallpaperSupervisor {
             .get("default")
             .or_else(|| self.workers.values().next());
         let active_title = if self.workers.len() > 1 {
-            Some(format!("{} displays active", self.workers.len()))
+            let count = self.workers.len().to_string();
+            Some(tr_fmt(
+                &settings.language,
+                "status.displaysActive",
+                "{count} displays active",
+                &[("count", count.as_str())],
+            ))
         } else {
             first.map(|s| s.title.clone())
         };
+
+        let (stream_telemetry, active_bytes) = self.aggregate_stream_telemetry();
+        let music_active = self
+            .workers
+            .values()
+            .any(|s| s.child.is_some() && frame_scene::is_music_wallpaper_dir(&s.wallpaper_path));
 
         SupervisorStatus {
             state: state.to_string(),
@@ -506,10 +679,35 @@ impl WallpaperSupervisor {
             worker_count: running_count,
             pid: first.and_then(|s| s.child.as_ref().map(Child::id)),
             memory_mb: self.worker_memory_mb(),
+            music_active,
+            stream_telemetry,
+            session_network_bytes: self.completed_network_bytes.saturating_add(active_bytes),
             paused: self.paused,
             muted: settings.muted,
             last_error: self.last_error.clone(),
         }
+    }
+
+    fn aggregate_stream_telemetry(&self) -> (Option<StreamTelemetry>, u64) {
+        let mut active_bytes: u64 = 0;
+        let mut primary: Option<StreamTelemetry> = None;
+        for (key, slot) in &self.workers {
+            let Ok(guard) = slot.telemetry.lock() else {
+                continue;
+            };
+            let Some(ref tel) = *guard else {
+                continue;
+            };
+            active_bytes = active_bytes.saturating_add(tel.session_bytes);
+            if key == "default" || primary.is_none() {
+                primary = Some(tel.clone());
+            } else if let Some(ref mut acc) = primary {
+                acc.speed_bps = acc.speed_bps.saturating_add(tel.speed_bps);
+                acc.peak_speed_bps = acc.peak_speed_bps.max(tel.peak_speed_bps);
+                acc.session_bytes = acc.session_bytes.saturating_add(tel.session_bytes);
+            }
+        }
+        (primary, active_bytes)
     }
 
     fn spawn_worker_process(
@@ -518,7 +716,7 @@ impl WallpaperSupervisor {
         wallpaper_path: &Path,
         settings: &AppSettings,
         ready_event_name: Option<&str>,
-    ) -> Result<Child, String> {
+    ) -> Result<(Child, SharedTelemetry), String> {
         if !self.worker_exe.is_file() {
             let msg = format!(
                 "Wallpaper worker `{}` not found. Build workspace with `cargo build --release -p frame-tools -p frame-ui`.",
@@ -556,41 +754,118 @@ impl WallpaperSupervisor {
         if let Some(we_assets) = &settings.we_assets_override {
             cmd.arg("--we-assets").arg(we_assets);
         }
+        if frame_scene::is_music_wallpaper_dir(wallpaper_path) {
+            cmd.arg("--source")
+                .arg(&settings.music.source_filter)
+                .arg(if settings.music.visualizer_enabled {
+                    "--visualizer"
+                } else {
+                    "--no-visualizer"
+                })
+                .arg("--viz-style")
+                .arg(&settings.music.visualizer_style)
+                .arg("--backdrop")
+                .arg(&settings.music.backdrop_style);
+            if !settings.music.show_album_art {
+                cmd.arg("--no-art");
+            }
+            if !settings.music.show_track_info {
+                cmd.arg("--no-info");
+            }
+            if !settings.music.show_progress {
+                cmd.arg("--no-progress");
+            }
+            if settings.music.exclude_browsers {
+                cmd.arg("--exclude-browsers");
+            }
+            if !settings.music.show_controls {
+                cmd.arg("--no-controls");
+            }
+        }
         let stderr_stdio = open_worker_stderr_log()
             .map(Stdio::from)
             .unwrap_or_else(Stdio::null);
         // Spawn at normal CPU priority so initial `.tex` decoding and DX12 shader setup finish
         // as fast as possible; the worker drops itself to `BELOW_NORMAL_PRIORITY_CLASS` once
-        // frame 1 has presented.
+        // frame 1 has presented. Stream workers emit `frame-net:{json}` telemetry on stdout.
+        let is_stream = frame_scene::is_stream_wallpaper_dir(wallpaper_path)
+            || wallpaper_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(frame_scene::STREAM_MANIFEST_FILE));
         cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(if is_stream {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(stderr_stdio)
             .creation_flags(CREATE_NO_WINDOW);
 
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             let msg = format!("Failed to launch wallpaper worker: {e}");
             self.last_error = Some(msg.clone());
             msg
         })?;
+        let telemetry: SharedTelemetry = Arc::new(Mutex::new(None));
+        if is_stream && let Some(stdout) = child.stdout.take() {
+            let sink = Arc::clone(&telemetry);
+            thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(tel) = StreamTelemetry::parse_line(&line)
+                        && let Ok(mut guard) = sink.lock()
+                    {
+                        *guard = Some(tel);
+                    }
+                }
+            });
+        }
         if let Some(job) = &self.job {
             job.assign(&child);
         }
-        Ok(child)
+        Ok((child, telemetry))
     }
 
-    fn terminate_retiring_children(&mut self) {
-        for mut r in self.retiring.drain(..) {
+    /// Kills retiring workers that overlap `monitor_key` (`"default"` overlaps every display).
+    fn terminate_retiring_children(&mut self, monitor_key: &str) {
+        for mut r in self.retiring.extract_if(.., |r| {
+            monitor_key == "default" || r.monitor_key == "default" || r.monitor_key == monitor_key
+        }) {
             let _ = r.child.kill();
             let _ = r.child.wait();
         }
     }
 
     fn terminate_all_children(&mut self) {
-        self.terminate_retiring_children();
+        self.terminate_retiring_children("default");
+        let mut flushed: u64 = 0;
         for slot in self.workers.values_mut() {
+            flushed = flushed.saturating_add(take_slot_bytes(&slot.telemetry));
             terminate_slot(slot);
         }
+        self.completed_network_bytes = self.completed_network_bytes.saturating_add(flushed);
     }
+}
+
+fn take_slot_bytes(telemetry: &SharedTelemetry) -> u64 {
+    telemetry
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take().map(|t| t.session_bytes))
+        .unwrap_or(0)
+}
+
+fn primary_monitor_key() -> Option<String> {
+    frame_desktop_host::enumerate_monitors()
+        .ok()?
+        .into_iter()
+        .find(|m| m.is_primary)
+        .map(|m| m.device_name)
+}
+
+fn is_primary_monitor_key(monitor_key: &str) -> bool {
+    primary_monitor_key().is_some_and(|pk| pk.eq_ignore_ascii_case(monitor_key))
 }
 
 fn worker_stderr_log_path() -> PathBuf {
@@ -657,11 +932,19 @@ pub fn resolve_worker_executable() -> PathBuf {
         if sibling.is_file() {
             return sibling;
         }
-        if let Some(parent) = dir.parent() {
-            let up = parent.join("frame-tools.exe");
-            if up.is_file() {
-                return up;
+        // Handle `target/<profile>/deps/` and `target/<profile>/build/<crate>/<hash>/out/` test binaries.
+        for ancestor in dir.ancestors().skip(1).take(5) {
+            let candidate = ancestor.join("frame-tools.exe");
+            if candidate.is_file() {
+                return candidate;
             }
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        let debug = PathBuf::from("target/debug/frame-tools.exe");
+        if debug.is_file() {
+            return debug;
         }
     }
     let release = PathBuf::from("target/release/frame-tools.exe");
@@ -684,5 +967,71 @@ mod tests {
         assert_eq!(st.worker_count, 0);
         assert!(st.pid.is_none());
         assert!(!st.paused);
+    }
+
+    fn idle_child() -> Child {
+        Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn idle child")
+    }
+
+    /// Supervisor with a replacement running and an old worker retiring on each of `keys`.
+    fn supervisor_mid_handoff(keys: &[&str]) -> WallpaperSupervisor {
+        let mut sup = WallpaperSupervisor::new();
+        for key in keys {
+            sup.workers.insert(
+                key.to_string(),
+                WorkerSlot {
+                    monitor_key: key.to_string(),
+                    wallpaper_path: PathBuf::new(),
+                    title: String::new(),
+                    child: Some(idle_child()),
+                    telemetry: Arc::new(Mutex::new(None)),
+                },
+            );
+            let name = format!(
+                "Local\\frame-rust-test-{}-{key}-{:p}",
+                std::process::id(),
+                &sup
+            );
+            sup.retiring.push(RetiringWorker {
+                child: idle_child(),
+                monitor_key: key.to_string(),
+                ready_event: OwnedNamedEvent::create(&name),
+                started_at: Instant::now(),
+            });
+        }
+        sup
+    }
+
+    fn retiring_keys(sup: &WallpaperSupervisor) -> Vec<&str> {
+        sup.retiring
+            .iter()
+            .map(|r| r.monitor_key.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn ready_signal_retires_only_its_own_display() {
+        let mut sup = supervisor_mid_handoff(&["D1", "D2"]);
+        sup.poll_retiring();
+        assert_eq!(retiring_keys(&sup), ["D1", "D2"]);
+        let event = sup.retiring[0].ready_event.as_ref().expect("event").0;
+        // SAFETY: `event` is a live event handle owned by `sup.retiring[0]`.
+        unsafe { windows::Win32::System::Threading::SetEvent(event) }.expect("signal");
+        sup.poll_retiring();
+        assert_eq!(retiring_keys(&sup), ["D2"]);
+    }
+
+    #[test]
+    fn stale_retiring_cleanup_is_scoped_to_the_display() {
+        let mut sup = supervisor_mid_handoff(&["D1", "D2"]);
+        sup.terminate_retiring_children("D2");
+        assert_eq!(retiring_keys(&sup), ["D1"]);
+        sup.terminate_retiring_children("default");
+        assert!(sup.retiring.is_empty());
     }
 }

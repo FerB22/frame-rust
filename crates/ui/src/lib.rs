@@ -8,14 +8,17 @@ pub mod archive;
 pub mod autostart;
 pub mod catalog;
 pub mod hotkeys;
+pub mod i18n;
 pub mod instance;
 pub mod ipc;
 pub mod protocol;
 pub mod sources;
+pub mod static_wallpaper;
 pub mod supervisor;
 pub mod updater;
 pub mod window;
 pub mod workshop;
+pub mod youtube;
 
 /// Returns the per-user diagnostics log directory (`%LOCALAPPDATA%\frame-rust\logs`).
 #[must_use]

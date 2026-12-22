@@ -9,6 +9,10 @@ pub const FFT_SIZE: usize = 2048;
 /// Number of spectrum bands per stereo channel (`64` Left + `64` Right = `128` total).
 pub const BANDS_PER_CHANNEL: usize = 64;
 
+/// Quietest spectrum peak the automatic gain still lifts to full scale. Low enough that a
+/// wallpaper playing its own music at 20% volume drives its effects as it does at 100%.
+const AGC_FLOOR: f32 = 0.03;
+
 /// Thread-safe snapshot of the current stereo audio spectrum.
 #[derive(Debug, Clone, Copy)]
 pub struct AudioSpectrumSnapshot {
@@ -96,6 +100,11 @@ pub struct SpectrumAnalyzer {
     scratch_im: [f32; FFT_SIZE],
     smooth_l: [f32; BANDS_PER_CHANNEL],
     smooth_r: [f32; BANDS_PER_CHANNEL],
+    /// Per-band gain applied after AGC, so mids and treble reach the levels wallpapers expect.
+    tilt: [f32; BANDS_PER_CHANNEL],
+    /// Running slow-decay peak for gentle automatic gain control (AGC), matching WE's
+    /// loudness-adaptive audio spectrum feel at low/moderate Windows volume levels.
+    agc_peak: f32,
 }
 
 impl SpectrumAnalyzer {
@@ -127,6 +136,14 @@ impl SpectrumAnalyzer {
             *slot = (b0, b1);
         }
 
+        // Music energy falls with frequency, so with bass bands calibrated, effects averaging the
+        // whole spectrum (`frequencymax: 15`) stayed under their audio bounds. Bass is untouched.
+        let tilt = std::array::from_fn(|band| {
+            let t = band as f32 / (BANDS_PER_CHANNEL - 1) as f32;
+            let s = ((t - 0.1) / 0.4).clamp(0.0, 1.0);
+            1.0 + 1.6 * s * s * (3.0 - 2.0 * s)
+        });
+
         Self {
             sample_rate: sr,
             ring_l: [0.0; FFT_SIZE],
@@ -138,6 +155,8 @@ impl SpectrumAnalyzer {
             scratch_im: [0.0; FFT_SIZE],
             smooth_l: [0.0; BANDS_PER_CHANNEL],
             smooth_r: [0.0; BANDS_PER_CHANNEL],
+            tilt,
+            agc_peak: 0.12,
         }
     }
 
@@ -168,8 +187,39 @@ impl SpectrumAnalyzer {
 
     /// Runs stereo FFT + smoothing and returns the updated [`AudioSpectrumSnapshot`].
     pub fn compute_snapshot(&mut self) -> AudioSpectrumSnapshot {
-        let raw_l = self.analyze_channel(true);
-        let raw_r = self.analyze_channel(false);
+        let mut raw_l = self.analyze_channel(true);
+        let mut raw_r = self.analyze_channel(false);
+
+        let mut frame_raw_peak = 0.0f32;
+        for i in 0..BANDS_PER_CHANNEL {
+            frame_raw_peak = frame_raw_peak.max(raw_l[i]).max(raw_r[i]);
+        }
+
+        // Gentle AGC: lift quiet system audio / soft classical tracks so narrow-range visualizers
+        // (e.g. Simple_Audio_Bars with 0..0.07 bounds) stay clearly reactive at normal volume,
+        // while keeping true silence at exact 0.0 and loud tracks bounded.
+        if frame_raw_peak > 1e-4 {
+            if frame_raw_peak > self.agc_peak {
+                self.agc_peak += (frame_raw_peak - self.agc_peak) * 0.35;
+            } else {
+                self.agc_peak = (self.agc_peak * 0.992).max(AGC_FLOOR);
+            }
+            let agc_gain = (0.85 / self.agc_peak.max(AGC_FLOOR)).max(1.0);
+            for i in 0..BANDS_PER_CHANNEL {
+                raw_l[i] = ((raw_l[i] * agc_gain).powf(0.75) * self.tilt[i]).min(2.0);
+                raw_r[i] = ((raw_r[i] * agc_gain).powf(0.75) * self.tilt[i]).min(2.0);
+                if raw_l[i] < 1e-4 {
+                    raw_l[i] = 0.0;
+                }
+                if raw_r[i] < 1e-4 {
+                    raw_r[i] = 0.0;
+                }
+            }
+        } else {
+            self.agc_peak = (self.agc_peak * 0.99).max(0.08);
+            raw_l = [0.0; BANDS_PER_CHANNEL];
+            raw_r = [0.0; BANDS_PER_CHANNEL];
+        }
 
         let mut peak = 0.0f32;
         for i in 0..BANDS_PER_CHANNEL {
@@ -228,8 +278,8 @@ impl SpectrumAnalyzer {
             let avg_mag = sum_mag / count;
             // Blend RMS/peak with gentle high-frequency perceptual boost matching WE visualizer feel.
             let treble_boost = 1.0 + 1.5 * (band_idx as f32 / (BANDS_PER_CHANNEL - 1) as f32);
-            let val = ((0.6 * max_mag + 0.4 * avg_mag) * treble_boost).powf(0.75);
-            bands[band_idx] = if val < 1e-4 { 0.0 } else { val.min(2.0) };
+            let val = (0.6 * max_mag + 0.4 * avg_mag) * treble_boost;
+            bands[band_idx] = if val < 1e-4 { 0.0 } else { val };
         }
         bands
     }
@@ -345,5 +395,62 @@ mod tests {
             decayed = analyzer.decay_silence();
         }
         assert!(decayed.is_silent(), "expected decay to silence");
+    }
+
+    #[test]
+    fn soft_agc_lifts_quiet_audio_while_preserving_silence() {
+        let sr = 48_000u32;
+        let mut analyzer = SpectrumAnalyzer::new(sr);
+        // Simulate soft music (~3% amplitude, e.g. low Windows volume or celesta).
+        let mut lr = Vec::with_capacity(FFT_SIZE * 2);
+        for n in 0..FFT_SIZE {
+            let t = n as f32 / sr as f32;
+            let s = (TAU * 523.25 * t).sin() * 0.03;
+            lr.push(s);
+            lr.push(s);
+        }
+        analyzer.push_stereo(&lr);
+        let snap = analyzer.compute_snapshot();
+        assert!(
+            snap.peak > 0.25,
+            "soft audio should be lifted by AGC to drive visualizers, got peak={}",
+            snap.peak
+        );
+    }
+
+    /// One tone per octave falling 3 dB each, roughly how music spreads its energy.
+    fn music_like(amplitude: f32) -> AudioSpectrumSnapshot {
+        let sr = 48_000u32;
+        let mut analyzer = SpectrumAnalyzer::new(sr);
+        let mut lr = Vec::with_capacity(FFT_SIZE * 2);
+        for n in 0..FFT_SIZE {
+            let t = n as f32 / sr as f32;
+            let s: f32 = (0..9)
+                .map(|o| (TAU * 60.0 * 2f32.powi(o) * t).sin() * 0.707f32.powi(o))
+                .sum();
+            lr.extend([s * amplitude, s * amplitude]);
+        }
+        let mut snap = AudioSpectrumSnapshot::SILENT;
+        for _ in 0..240 {
+            analyzer.push_stereo(&lr);
+            snap = analyzer.compute_snapshot();
+        }
+        snap
+    }
+
+    #[test]
+    fn treble_is_lifted_without_changing_bass() {
+        let analyzer = SpectrumAnalyzer::new(48_000);
+        assert!(analyzer.tilt[..7].iter().all(|g| (*g - 1.0).abs() < 1e-3));
+        assert!(analyzer.tilt.windows(2).all(|w| w[1] >= w[0]));
+        assert!((analyzer.tilt[63] - 2.6).abs() < 1e-3);
+    }
+
+    #[test]
+    fn low_volume_drives_effects_like_full_volume() {
+        let (loud, quiet) = (music_like(0.3), music_like(0.06));
+        for (l, q) in loud.left_64.iter().zip(&quiet.left_64) {
+            assert!((l - q).abs() < 0.02, "{l} vs {q}");
+        }
     }
 }

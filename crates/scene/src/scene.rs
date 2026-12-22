@@ -497,6 +497,9 @@ pub struct SceneObject {
     /// Optional parent object ID.
     #[serde(default)]
     pub parent: Option<u64>,
+    /// Optional named bone attachment point on the parent puppet (`.mdl` `MDAT` section).
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
+    pub attachment: Option<String>,
     /// Model JSON path (`models/*.json`) for image/puppet layers.
     #[serde(default)]
     pub image: Option<String>,
@@ -600,12 +603,21 @@ pub struct SceneObject {
     /// Optional particle instance overrides.
     #[serde(default)]
     pub instanceoverride: Option<Value>,
+    /// Optional per-object material instance overrides (`textures`, `combos`, `constantshadervalues`, `usertextures`).
+    #[serde(default)]
+    pub instance: Option<Value>,
     /// Optional animation layers (puppet rigs).
     #[serde(default, deserialize_with = "crate::flex::vec_or_null")]
     pub animationlayers: Vec<Value>,
     /// Sound playback mode (`loop`, `random`, `single`, ...).
     #[serde(default)]
     pub playbackmode: Option<String>,
+    /// Shortest pause in seconds between plays of a `random` sound layer.
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
+    pub mintime: Option<f32>,
+    /// Longest pause in seconds between plays of a `random` sound layer.
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
+    pub maxtime: Option<f32>,
     /// Whether this sound layer stays silent at load until triggered via `layer.play()`.
     #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub startsilent: Option<bool>,
@@ -994,5 +1006,30 @@ mod tests {
         let doc = SceneDocument::parse_str(json).expect("parse vec2 and numeric padding");
         assert_eq!(doc.objects[0].padding_px(), 32.0);
         assert_eq!(doc.objects[1].padding_px(), 24.0);
+    }
+
+    #[test]
+    fn parses_parent_and_puppet_attachment_fields() {
+        let json = r#"{
+            "objects": [
+                {
+                    "id": 22,
+                    "name": "body",
+                    "image": "models/body.json"
+                },
+                {
+                    "id": 114,
+                    "parent": 22,
+                    "attachment": "head",
+                    "name": "hair",
+                    "image": "models/hair.json"
+                }
+            ]
+        }"#;
+        let doc = SceneDocument::parse_str(json).expect("parse attachment object");
+        assert_eq!(doc.objects[0].parent, None);
+        assert_eq!(doc.objects[0].attachment, None);
+        assert_eq!(doc.objects[1].parent, Some(22));
+        assert_eq!(doc.objects[1].attachment.as_deref(), Some("head"));
     }
 }

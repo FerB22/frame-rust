@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use frame_audio::{
-    MediaPlaybackState as AudioMediaPlaybackState, OtherAudioMonitor, SmtcMediaMonitor,
-    WasapiLoopbackCapture,
+    MediaMetadataSnapshot, MediaPlaybackState as AudioMediaPlaybackState, OtherAudioMonitor,
+    SmtcMediaMonitor, WasapiLoopbackCapture,
 };
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
@@ -18,8 +18,8 @@ use frame_desktop_host::{
 };
 use frame_scene::WallpaperType;
 use frame_web::{
-    MediaPlaybackState, MediaPropertiesEvent, WebIpcMessage, WebWallpaperConfig, WebWallpaperView,
-    resolve_web_wallpaper_input,
+    MediaPlaybackState, MediaPropertiesEvent, MediaTimelineEvent, WebIpcMessage,
+    WebWallpaperConfig, WebWallpaperView, resolve_web_wallpaper_input,
 };
 
 use crate::{has_flag, install_ctrlc_flag, parse_opt_u64_flag, parse_str_flag, parse_u64_flag};
@@ -125,6 +125,9 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
     let muted = has_flag(flag_args, "--mute") || synthetic;
     let render_scale_percent = saved_settings.render_scale_percent;
     let high_perf_gpu = saved_settings.high_perf_gpu;
+    let css_filter = saved_settings
+        .display_override_for_path(preset_dir.as_deref().unwrap_or(&root_dir))
+        .to_css_filter();
     let mut views: HashMap<String, WebWallpaperView> = HashMap::new();
     for win in host.windows() {
         let cfg = WebWallpaperConfig {
@@ -139,6 +142,8 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
             muted,
             render_scale_percent,
             high_perf_gpu,
+            dpi_scale: win.monitor().dpi_x.max(48) as f32 / 96.0,
+            css_filter: css_filter.clone(),
         };
         let view = WebWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;
         views.insert(win.monitor().device_name.clone(), view);
@@ -271,6 +276,8 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
             muted: true,
             render_scale_percent: 100,
             high_perf_gpu: false,
+            dpi_scale: win.monitor().dpi_x.max(48) as f32 / 96.0,
+            css_filter: None,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -286,6 +293,7 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
         for msg in view.pump_ipc() {
             match msg {
                 WebIpcMessage::DomReady => saw_dom_ready = true,
+                WebIpcMessage::CrossOriginIframe | WebIpcMessage::ListenerRegistered { .. } => {}
                 WebIpcMessage::RequestRandomFile { .. } => saw_random_req = true,
             }
         }
@@ -314,6 +322,30 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
         start.elapsed().as_secs_f32()
     );
     Ok(())
+}
+
+fn push_full_media_snapshot(view: &WebWallpaperView, snap: &MediaMetadataSnapshot) {
+    let web_state = match snap.state {
+        AudioMediaPlaybackState::Stopped => MediaPlaybackState::Stopped,
+        AudioMediaPlaybackState::Playing => MediaPlaybackState::Playing,
+        AudioMediaPlaybackState::Paused => MediaPlaybackState::Paused,
+    };
+    let props_ev = MediaPropertiesEvent {
+        title: snap.title.clone(),
+        artist: snap.artist.clone(),
+        sub_title: snap.sub_title.clone(),
+        album_title: snap.album_title.clone(),
+        album_artist: snap.album_artist.clone(),
+        genres: String::new(),
+        content_type: "music".to_string(),
+    };
+    let _ = view.push_media_status(true);
+    let _ = view.push_media_playback(web_state);
+    let _ = view.push_media_properties(&props_ev);
+    let _ = view.push_media_timeline(MediaTimelineEvent {
+        position: snap.position_sec,
+        duration: snap.duration_sec,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -345,11 +377,13 @@ fn run_web_event_loop(
     let mut audio_capture = audio_enabled.then(WasapiLoopbackCapture::start);
     let media_enabled = project.is_none_or(|p| p.general.supportsmultimedia);
     let mut smtc_monitor = media_enabled.then(SmtcMediaMonitor::start);
-    let mut other_audio_mon = watch_other_audio.then(OtherAudioMonitor::start);
+    let mut other_audio_mon = watch_other_audio.then(crate::start_other_audio_monitor);
     let mut media_rev = 0u64;
-    let mut sent_media_status = false;
+    let mut timeline_rev = 0u64;
     let mut sent_silent_audio = true;
-    let mut last_cursor_sent: Option<(String, i32, i32)> = None;
+    let mut last_cursor_sent: Option<(String, i32, i32, u8)> = None;
+    let mut prev_lbutton_down = false;
+    let mut active_drag_monitor: Option<String> = None;
     let mut was_all_paused = false;
     let mut did_post_load_trim = false;
 
@@ -387,7 +421,8 @@ fn run_web_event_loop(
                     views.remove(removed);
                 }
                 for updated in &ev.topology_diff.updated {
-                    if let Some(v) = views.get(&updated.device_name) {
+                    if let Some(v) = views.get_mut(&updated.device_name) {
+                        v.set_dpi_scale(updated.dpi_x.max(48) as f32 / 96.0);
                         let _ = v.resize(updated.bounds.width(), updated.bounds.height());
                     }
                 }
@@ -409,6 +444,12 @@ fn run_web_event_loop(
                             muted,
                             render_scale_percent,
                             high_perf_gpu,
+                            dpi_scale: added.dpi_x.max(48) as f32 / 96.0,
+                            css_filter: frame_scene::AppSettings::load_or_default(
+                                &frame_scene::AppSettings::default_path(),
+                            )
+                            .ok()
+                            .and_then(|s| s.display_override_for_path(root_dir).to_css_filter()),
                         };
                         let view = WebWallpaperView::build_for_window(win, cfg)
                             .map_err(|e| e.to_string())?;
@@ -428,6 +469,18 @@ fn run_web_event_loop(
                     eprintln!("Web pause warning on {name}: {err}");
                 }
                 view.set_muted(eff_muted);
+            }
+
+            // Lazily start WASAPI loopback / SMTC even if `project.json` omitted
+            // `supportsaudioprocessing` / `supportsmultimedia` as soon as the page registers a listener.
+            if audio_capture.is_none() && views.values().any(WebWallpaperView::wants_audio) {
+                audio_capture = Some(WasapiLoopbackCapture::start());
+                sent_silent_audio = false;
+            }
+            if smtc_monitor.is_none() && views.values().any(WebWallpaperView::wants_media) {
+                smtc_monitor = Some(SmtcMediaMonitor::start());
+                media_rev = 0;
+                timeline_rev = 0;
             }
 
             if !did_post_load_trim && start.elapsed() >= Duration::from_secs(4) {
@@ -450,6 +503,7 @@ fn run_web_event_loop(
             }
             if was_all_paused {
                 was_all_paused = false;
+                sent_silent_audio = false;
                 if let Some(ref audio) = audio_capture {
                     audio.set_paused(false);
                 }
@@ -467,32 +521,86 @@ fn run_web_event_loop(
         };
 
         let now = Instant::now();
-        next_tick = (next_tick + tick_interval).max(now);
+        let active_tick = if active_drag_monitor.is_some() {
+            tick_interval.min(Duration::from_millis(16))
+        } else {
+            tick_interval
+        };
+        next_tick = (next_tick + active_tick).max(now);
 
+        let mut repin_behind_icons = false;
         if let Some(cursor) = host.sample_cursor_now()
-            && cursor.over_desktop
             && let Some(view) = views.get(&cursor.monitor_device)
             && !view.is_paused()
         {
-            let unchanged = last_cursor_sent.as_ref().is_some_and(|(m, x, y)| {
-                *x == cursor.local_px.0 && *y == cursor.local_px.1 && m == &cursor.monitor_device
+            let (lbutton_down, lbutton_pressed) = frame_desktop_host::poll_left_mouse_button();
+            let pressed_down = cursor.over_desktop
+                && ((lbutton_down && !prev_lbutton_down)
+                    || (!prev_lbutton_down && lbutton_pressed));
+            let quick_tap = pressed_down && !lbutton_down;
+            let released_up = !lbutton_down && prev_lbutton_down;
+
+            if pressed_down {
+                // Ensure Chromium's hover target is updated at the exact click coordinate before
+                // dispatching `mousePressed` (required by WebGL raycast/drag canvases like Elastic Man).
+                let _ =
+                    view.forward_mouse_move_with_buttons(cursor.local_px.0, cursor.local_px.1, 0);
+                active_drag_monitor = Some(cursor.monitor_device.clone());
+                let _ = view.forward_mouse_button(cursor.local_px.0, cursor.local_px.1, true);
+                repin_behind_icons = true;
+                if quick_tap {
+                    active_drag_monitor = None;
+                    let _ = view.forward_mouse_button(cursor.local_px.0, cursor.local_px.1, false);
+                }
+            }
+
+            let buttons = u8::from(active_drag_monitor.is_some() && lbutton_down);
+            let unchanged = last_cursor_sent.as_ref().is_some_and(|(m, x, y, b)| {
+                *x == cursor.local_px.0
+                    && *y == cursor.local_px.1
+                    && *b == buttons
+                    && m == &cursor.monitor_device
             });
             if !unchanged {
-                let _ = view.forward_mouse_move(cursor.local_px.0, cursor.local_px.1);
-                if let Some((m, x, y)) = last_cursor_sent.as_mut() {
+                let _ = view.forward_mouse_move_with_buttons(
+                    cursor.local_px.0,
+                    cursor.local_px.1,
+                    buttons,
+                );
+                if let Some((m, x, y, b)) = last_cursor_sent.as_mut() {
                     if m != &cursor.monitor_device {
                         m.clone_from(&cursor.monitor_device);
                     }
                     *x = cursor.local_px.0;
                     *y = cursor.local_px.1;
+                    *b = buttons;
                 } else {
                     last_cursor_sent = Some((
                         cursor.monitor_device.clone(),
                         cursor.local_px.0,
                         cursor.local_px.1,
+                        buttons,
                     ));
                 }
             }
+
+            if released_up
+                && let Some(drag_mon) = active_drag_monitor.take()
+                && let Some(drag_view) = views.get(&drag_mon)
+                && !drag_view.is_paused()
+            {
+                let _ = drag_view.forward_mouse_button(cursor.local_px.0, cursor.local_px.1, false);
+            }
+            prev_lbutton_down = lbutton_down;
+        } else {
+            let (lbutton_down, _) = frame_desktop_host::poll_left_mouse_button();
+            if !lbutton_down {
+                active_drag_monitor = None;
+            }
+            prev_lbutton_down = lbutton_down;
+        }
+        if repin_behind_icons {
+            host.ensure_behind_icons();
         }
 
         if let Some(ref audio) = audio_capture
@@ -512,32 +620,32 @@ fn run_web_event_loop(
 
         if let Some(ref smtc) = smtc_monitor
             && !events.all_monitors_paused()
-            && let Some(snap) = smtc.snapshot_if_changed(&mut media_rev)
         {
-            let web_state = match snap.state {
-                AudioMediaPlaybackState::Stopped => MediaPlaybackState::Stopped,
-                AudioMediaPlaybackState::Playing => MediaPlaybackState::Playing,
-                AudioMediaPlaybackState::Paused => MediaPlaybackState::Paused,
-            };
-            let props_ev = MediaPropertiesEvent {
-                title: snap.title,
-                artist: snap.artist,
-                sub_title: snap.sub_title,
-                album_title: snap.album_title,
-                album_artist: snap.album_artist,
-                genres: String::new(),
-                content_type: "music".to_string(),
-            };
-            for view in views.values() {
-                if !view.is_paused() {
-                    if !sent_media_status {
-                        let _ = view.push_media_status(true);
+            if let Some(snap) = smtc.snapshot_if_changed(&mut media_rev) {
+                for view in views.values_mut() {
+                    if !view.is_paused() {
+                        let _ = view.take_media_resync_needed();
+                        push_full_media_snapshot(view, &snap);
                     }
-                    let _ = view.push_media_playback(web_state);
-                    let _ = view.push_media_properties(&props_ev);
+                }
+                let _ = smtc.timeline_if_changed(&mut timeline_rev);
+            } else {
+                let mut resync_snap: Option<MediaMetadataSnapshot> = None;
+                for view in views.values_mut() {
+                    if !view.is_paused() && view.take_media_resync_needed() {
+                        let snap = resync_snap.get_or_insert_with(|| smtc.latest());
+                        push_full_media_snapshot(view, snap);
+                    }
+                }
+                if let Some((position, duration)) = smtc.timeline_if_changed(&mut timeline_rev) {
+                    let tl_ev = MediaTimelineEvent { position, duration };
+                    for view in views.values() {
+                        if !view.is_paused() {
+                            let _ = view.push_media_timeline(tl_ev);
+                        }
+                    }
                 }
             }
-            sent_media_status = true;
         }
     }
     if let Some(ref mut mon) = other_audio_mon {

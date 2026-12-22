@@ -132,23 +132,19 @@ impl SceneAssetSource {
         }
 
         // 2. Loose scene directory.
-        if let Some(dir) = &self.scene_dir {
-            let full = dir.join(&norm);
-            if full.is_file()
-                && let Ok(bytes) = fs::read(&full)
-            {
-                return Some(bytes);
-            }
+        if let Some(dir) = &self.scene_dir
+            && let Some(full) = find_asset_file(dir, &norm)
+            && let Ok(bytes) = fs::read(&full)
+        {
+            return Some(bytes);
         }
 
         // 3. User's local Steam WE assets/ directory.
-        if let Some(we_dir) = &self.we_assets_dir {
-            let full = we_dir.join(&norm);
-            if full.is_file()
-                && let Ok(bytes) = fs::read(&full)
-            {
-                return Some(bytes);
-            }
+        if let Some(we_dir) = &self.we_assets_dir
+            && let Some(full) = find_asset_file(we_dir, &norm)
+            && let Ok(bytes) = fs::read(&full)
+        {
+            return Some(bytes);
         }
 
         None
@@ -260,8 +256,8 @@ impl SceneAssetSource {
                 return true;
             }
             if let Some(dir) = &self.scene_dir
-                && dir.join(&v).is_file()
-                && dir.join(&f).is_file()
+                && find_asset_file(dir, &v).is_some()
+                && find_asset_file(dir, &f).is_some()
             {
                 return true;
             }
@@ -342,38 +338,115 @@ impl SceneAssetSource {
     /// -> `"materials/FPE Sunny School Day .tex"`), falling back to a trimmed lookup if needed.
     #[must_use]
     pub fn read_texture_bytes(&self, tex_ref: &str) -> Option<(String, Vec<u8>)> {
-        let raw = tex_ref
-            .trim_matches(|c| matches!(c, '\r' | '\n' | '\t'))
-            .replace('\\', "/");
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with("_rt_") || trimmed.starts_with("_alias_") {
-            return None;
-        }
-        let mut variants = Vec::with_capacity(2);
-        variants.push(raw.as_str());
-        if trimmed != raw.as_str() {
-            variants.push(trimmed);
-        }
-        let mut candidates = Vec::with_capacity(8);
-        for v in variants {
-            if v.to_ascii_lowercase().ends_with(".tex") {
-                candidates.push(v.to_string());
-                if !v.to_ascii_lowercase().starts_with("materials/") {
-                    candidates.push(format!("materials/{v}"));
-                }
-            } else {
-                candidates.push(format!("materials/{v}.tex"));
-                candidates.push(format!("{v}.tex"));
-                candidates.push(v.to_string());
-            }
-        }
-        for c in candidates {
-            if let Some(bytes) = self.read_bytes(&c) {
-                return Some((c, bytes));
-            }
-        }
-        None
+        texture_candidates(tex_ref)
+            .into_iter()
+            .find_map(|candidate| self.read_bytes(&candidate).map(|bytes| (candidate, bytes)))
     }
+
+    /// Resolves a `.tex` texture reference to the first virtual path that exists without reading
+    /// its bytes, so callers can deduplicate references and stream payloads one at a time.
+    #[must_use]
+    pub fn resolve_texture_path(&self, tex_ref: &str) -> Option<String> {
+        texture_candidates(tex_ref)
+            .into_iter()
+            .find(|candidate| self.has_bytes(candidate))
+    }
+
+    /// Returns whether `virtual_path` is servable from the `.pkg`, scene directory, or WE assets
+    /// directory, mirroring [`Self::read_bytes`] without copying any payload.
+    fn has_bytes(&self, virtual_path: &str) -> bool {
+        let Some(norm) = normalize_virtual_path(virtual_path) else {
+            return false;
+        };
+        if let Some(pkg) = &self.pkg
+            && (pkg.get_bytes(&norm).is_some()
+                || pkg
+                    .entries()
+                    .iter()
+                    .any(|e| e.normalized_path.eq_ignore_ascii_case(&norm)))
+        {
+            return true;
+        }
+        if let Some(dir) = &self.scene_dir
+            && find_asset_file(dir, &norm).is_some()
+        {
+            return true;
+        }
+        if let Some(dir) = &self.we_assets_dir
+            && find_asset_file(dir, &norm).is_some()
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/// Builds the ordered candidate virtual paths for a `.tex` reference, preserving meaningful
+/// leading/trailing spaces in texture stems.
+fn texture_candidates(tex_ref: &str) -> Vec<String> {
+    let raw = tex_ref
+        .trim_matches(|c| matches!(c, '\r' | '\n' | '\t'))
+        .replace('\\', "/");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("_rt_") || trimmed.starts_with("_alias_") {
+        return Vec::new();
+    }
+    let mut variants = Vec::with_capacity(2);
+    variants.push(raw.as_str());
+    if trimmed != raw.as_str() {
+        variants.push(trimmed);
+    }
+    let mut candidates = Vec::with_capacity(8);
+    for v in variants {
+        if v.to_ascii_lowercase().ends_with(".tex") {
+            candidates.push(v.to_string());
+            if !v.to_ascii_lowercase().starts_with("materials/") {
+                candidates.push(format!("materials/{v}"));
+            }
+        } else {
+            candidates.push(format!("materials/{v}.tex"));
+            candidates.push(format!("{v}.tex"));
+            candidates.push(v.to_string());
+        }
+    }
+    candidates
+}
+
+/// Resolve virtual WE asset filenames without changing the native scene or Steam root path.
+fn find_asset_file(root: &Path, relative: &str) -> Option<PathBuf> {
+    let exact = root.join(relative);
+    if exact.is_file() {
+        return Some(exact);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // WE assets were authored on case-insensitive Windows filesystems. Only inspect
+        // the immediate directory when an exact component is missing; reject ambiguity.
+        let normalized = normalize_virtual_path(relative)?;
+        let mut path = root.to_path_buf();
+        for component in normalized.split('/') {
+            let exact = path.join(component);
+            if exact.exists() {
+                path = exact;
+                continue;
+            }
+            let mut matches = fs::read_dir(&path).ok()?.flatten().filter(|entry| {
+                entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .eq_ignore_ascii_case(component.as_bytes())
+            });
+            let matched = matches.next()?.path();
+            if matches.next().is_some() {
+                return None;
+            }
+            path = matched;
+        }
+        path.is_file().then_some(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 /// Finds the `.pkg` archive inside a scene wallpaper directory.
@@ -471,6 +544,12 @@ mod tests {
         let (path, bytes) = src.read_texture_bytes("bg").unwrap();
         assert_eq!(path, "materials/bg.tex");
         assert_eq!(bytes, b"TEXDATA");
+        assert_eq!(
+            src.resolve_texture_path("bg").as_deref(),
+            Some("materials/bg.tex")
+        );
+        assert_eq!(src.resolve_texture_path("missing"), None);
+        assert_eq!(src.resolve_texture_path("../secret"), None);
         assert!(src.read_bytes("../secret.txt").is_none());
         assert!(src.read_bytes("C:/Windows/win.ini").is_none());
     }
@@ -516,5 +595,39 @@ mod tests {
             .expect("trailing space in texture stem must resolve");
         assert_eq!(path, "materials/Layer Name .tex");
         assert_eq!(bytes, b"SPACEDTEX");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn loose_assets_match_case_insensitively_without_discarding_exact_paths() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("frame_rust_case_{unique}"));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("Materials")).unwrap();
+        fs::create_dir(dir.join("Shaders")).unwrap();
+        fs::write(dir.join("Materials/Wall Tile.tex"), b"original").unwrap();
+        fs::write(dir.join("Shaders/Custom.vert"), b"vertex").unwrap();
+        fs::write(dir.join("Shaders/Custom.frag"), b"fragment").unwrap();
+        let src = SceneAssetSource::from_parts(None, Some(dir.clone()), None);
+        let original = src.read_texture_bytes("wall tile");
+        let custom_shader = src.has_project_shader("custom");
+        let pair = src.read_shader_pair("custom");
+
+        fs::write(dir.join("Materials/wall tile.tex"), b"other").unwrap();
+        let exact = src.read_bytes("Materials/Wall Tile.tex");
+        let ambiguous = src.read_bytes("materials/WALL TILE.tex");
+        let _ = fs::remove_dir_all(dir);
+
+        assert_eq!(
+            original,
+            Some(("materials/wall tile.tex".into(), b"original".to_vec()))
+        );
+        assert!(custom_shader);
+        assert_eq!(pair, Some(("vertex".into(), "fragment".into())));
+        assert_eq!(exact, Some(b"original".to_vec()));
+        assert_eq!(ambiguous, None);
     }
 }

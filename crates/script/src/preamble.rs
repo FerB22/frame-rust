@@ -398,6 +398,11 @@ globalThis.__weRegisterLayer = function(d) {
         __color: new Vec3(d.color[0], d.color[1], d.color[2]),
         __text: d.text,
         __texFrame: null,
+        __texFrameCount: 1,
+        __texDuration: 1.0,
+        __texPlaying: true,
+        __texControlled: false,
+        __texElapsed: 0.0,
         get origin() { return this.__origin.copy(); },
         set origin(v) { this.__origin = new Vec3(v); markDirty(); },
         get scale() { return this.__scale.copy(); },
@@ -472,18 +477,53 @@ globalThis.__weRegisterLayer = function(d) {
             const self = this;
             return {
                 setFrame(idx) {
-                    const n = Math.max(0, Math.floor(Number(idx) || 0));
+                    const raw = Math.max(0, Math.floor(Number(idx) || 0));
+                    const fc = self.__texFrameCount | 0;
+                    const n = fc > 1 ? Math.min(fc - 1, raw) : raw;
+                    self.__texControlled = true;
+                    if (self.__texDuration > 0 && fc > 1) {
+                        self.__texElapsed = (n / fc) * self.__texDuration;
+                    }
                     if (self.__texFrame !== n) {
                         self.__texFrame = n;
                         markDirty();
                     }
                 },
-                getFrame() { return self.__texFrame == null ? 0 : self.__texFrame; },
-                play() {},
-                pause() {},
-                stop() {},
-                isPlaying() { return self.__texFrame == null; },
-                frameCount: 1,
+                getFrame() {
+                    if (self.__texFrame != null) return self.__texFrame;
+                    const fc = Math.max(1, self.__texFrameCount | 0);
+                    const dur = self.__texDuration > 0 ? self.__texDuration : 1.0;
+                    const phase = ((self.__texElapsed % dur) + dur) % dur;
+                    return Math.min(fc - 1, Math.floor((phase / dur) * fc));
+                },
+                play() {
+                    self.__texControlled = true;
+                    self.__texPlaying = true;
+                    if (self.__texFrame == null) {
+                        self.__texFrame = 0;
+                    }
+                    markDirty();
+                },
+                pause() {
+                    self.__texControlled = true;
+                    self.__texPlaying = false;
+                    if (self.__texFrame == null) {
+                        self.__texFrame = this.getFrame();
+                    }
+                    markDirty();
+                },
+                stop() {
+                    self.__texControlled = true;
+                    self.__texPlaying = false;
+                    self.__texElapsed = 0.0;
+                    if (self.__texFrame !== 0) {
+                        self.__texFrame = 0;
+                    }
+                    markDirty();
+                },
+                isPlaying() { return !!self.__texPlaying; },
+                get frameCount() { return Math.max(1, self.__texFrameCount | 0); },
+                get duration() { return self.__texDuration > 0 ? self.__texDuration : 1.0; },
             };
         },
         getLayer(n) { return globalThis.__weScene.getLayer(n); },
@@ -491,6 +531,13 @@ globalThis.__weRegisterLayer = function(d) {
     globalThis.__weLayers[name] = layer;
     globalThis.__weLayerList.push(layer);
     return layer;
+};
+
+globalThis.__weSetLayerTexAnim = function(name, frameCount, duration) {
+    const l = globalThis.__weLayers[name];
+    if (!l) return;
+    l.__texFrameCount = Math.max(1, Math.floor(Number(frameCount) || 1));
+    l.__texDuration = Math.max(1.0 / 120.0, Number(duration) || 1.0);
 };
 
 globalThis.__weTakeLayerMutations = function() {
@@ -616,6 +663,23 @@ globalThis.__weTickFrame = function(frametime, runtime, cx, cy, cz) {
     globalThis.input.cursorScreenPosition.x = cx / cw;
     globalThis.input.cursorScreenPosition.y = cy / ch;
 
+    const layers = globalThis.__weLayerList;
+    for (let i = 0; i < layers.length; i++) {
+        const l = layers[i];
+        if (l.__texFrameCount > 1 && l.__texPlaying) {
+            const dur = l.__texDuration > 0 ? l.__texDuration : 1.0;
+            l.__texElapsed = (l.__texElapsed + Math.max(0, frametime)) % dur;
+            if (l.__texControlled) {
+                const fc = l.__texFrameCount | 0;
+                const f = Math.min(fc - 1, Math.floor((l.__texElapsed / dur) * fc));
+                if (l.__texFrame !== f) {
+                    l.__texFrame = f;
+                    globalThis.__weMutatedLayers[l.name] = true;
+                }
+            }
+        }
+    }
+
     const timers = globalThis.__weTimers;
     if (timers.length > 0) {
         const remaining = [];
@@ -665,28 +729,39 @@ globalThis.__weHasAudioBuffers = function() {
 globalThis.__weHasMediaListeners = function() {
     for (let i = 0; i < globalThis.__weScripts.length; i++) {
         const rec = globalThis.__weScripts[i];
-        if (rec && (rec.mediaPropertiesChanged || rec.mediaPlaybackChanged)) {
+        if (rec && (rec.mediaPropertiesChanged || rec.mediaPlaybackChanged || rec.mediaTimelineChanged || rec.mediaStatusChanged)) {
             return true;
         }
     }
     return false;
 };
 
-globalThis.__weDispatchMedia = function(propsEvent, playbackState) {
+globalThis.__weDispatchMedia = function(propsEvent, playbackState, positionSec, durationSec) {
+    const statusEvent = { enabled: true };
     const playbackEvent = {
         state: playbackState,
         isPlaying() { return playbackState === 1; },
         isPaused() { return playbackState === 2; },
         isStopped() { return playbackState === 0; },
     };
+    const timelineEvent = {
+        position: Number(positionSec) || 0,
+        duration: Number(durationSec) || 0,
+    };
     for (let i = 0; i < globalThis.__weScripts.length; i++) {
         const rec = globalThis.__weScripts[i];
         if (!rec) continue;
+        if (rec.mediaStatusChanged) {
+            try { rec.mediaStatusChanged(statusEvent); } catch (_) {}
+        }
         if (rec.mediaPropertiesChanged) {
             try { rec.mediaPropertiesChanged(propsEvent); } catch (_) {}
         }
         if (rec.mediaPlaybackChanged) {
             try { rec.mediaPlaybackChanged(playbackEvent); } catch (_) {}
+        }
+        if (rec.mediaTimelineChanged) {
+            try { rec.mediaTimelineChanged(timelineEvent); } catch (_) {}
         }
     }
 };
@@ -866,6 +941,8 @@ pub(crate) fn wrap_scenescript_factory(source: &str) -> String {
              _hovered: false,\n\
              mediaPropertiesChanged: typeof mediaPropertiesChanged === 'function' ? mediaPropertiesChanged : null,\n\
              mediaPlaybackChanged: typeof mediaPlaybackChanged === 'function' ? mediaPlaybackChanged : null,\n\
+             mediaTimelineChanged: typeof mediaTimelineChanged === 'function' ? mediaTimelineChanged : null,\n\
+             mediaStatusChanged: typeof mediaStatusChanged === 'function' ? mediaStatusChanged : null,\n\
              applyUserProperties: typeof applyUserProperties === 'function' ? applyUserProperties : null,\n\
          }};\n\
          }})"
