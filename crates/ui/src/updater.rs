@@ -149,15 +149,11 @@ pub fn parse_semver(raw: &str) -> Option<SemVer> {
 /// Queries GitHub Releases API for the latest official `frame-rust` release.
 #[must_use]
 pub fn check_for_updates() -> UpdateCheckResult {
-    let path = format!("/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/latest");
-    match winhttp_https_get_bytes("api.github.com", &path, true) {
-        Ok(bytes) => {
-            let text = String::from_utf8_lossy(&bytes);
-            parse_github_release_json(&text, CURRENT_VERSION)
-        }
-        Err(err) => UpdateCheckResult {
+    #[cfg(target_arch = "aarch64")]
+    {
+        UpdateCheckResult {
             current_version: CURRENT_VERSION.to_string(),
-            latest_version: None,
+            latest_version: Some(CURRENT_VERSION.to_string()),
             update_available: false,
             msi_url: None,
             msi_name: None,
@@ -168,8 +164,33 @@ pub fn check_for_updates() -> UpdateCheckResult {
                 "https://github.com/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases"
             )),
             release_notes: String::new(),
-            error: Some(err),
-        },
+            error: None,
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let path = format!("/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/latest");
+        match winhttp_https_get_bytes("api.github.com", &path, true) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                parse_github_release_json(&text, CURRENT_VERSION)
+            }
+            Err(err) => UpdateCheckResult {
+                current_version: CURRENT_VERSION.to_string(),
+                latest_version: None,
+                update_available: false,
+                msi_url: None,
+                msi_name: None,
+                msi_size_bytes: None,
+                msi_sha256: None,
+                sha256sums_url: None,
+                release_url: Some(format!(
+                    "https://github.com/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases"
+                )),
+                release_notes: String::new(),
+                error: Some(err),
+            },
+        }
     }
 }
 
